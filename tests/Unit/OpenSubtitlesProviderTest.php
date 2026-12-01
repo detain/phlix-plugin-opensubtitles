@@ -4247,6 +4247,43 @@ final class OpenSubtitlesProviderTest extends TestCase
         $this->assertCount(1, (array) $idle->getValue($survivorPool)['idle:443']);
     }
 
+    /**
+     * Reflection sentinel for closeHttpClient() (finding 023): the idle-socket
+     * cure reaches the vendor's pool through Client::$_connectionPool and
+     * ConnectionPool::$idle — two private names that are not a public API and
+     * are only guaranteed by the installed workerman/http-client v3.x. A
+     * vendor release that renames or reshapes either makes closeHttpClient()
+     * degrade silently to a zero-close, so the assumption is pinned here
+     * against the INSTALLED package: the sentinel reddens on CI the moment the
+     * vendor internals move, instead of the eviction cure rotting unnoticed.
+     * (The alternative — a tight composer constraint on the vendor — touches
+     * composer.lock and is estate release-ritual work, deliberately out.)
+     */
+    public function test_close_http_client_reflection_sentinel_resolves_the_installed_vendor_internals(): void
+    {
+        $this->assertTrue(
+            (new \ReflectionClass(\Workerman\Http\Client::class))->hasProperty('_connectionPool'),
+            'workerman/http-client drift: Client::$_connectionPool no longer exists, so closeHttpClient() silently closes zero idle sockets — update it and this sentinel together.'
+        );
+        $this->assertTrue(
+            (new \ReflectionClass(\Workerman\Http\ConnectionPool::class))->hasProperty('idle'),
+            'workerman/http-client drift: ConnectionPool::$idle no longer exists, so closeHttpClient() silently closes zero idle sockets — update it and this sentinel together.'
+        );
+
+        $client = new \Workerman\Http\Client(['timeout' => 1.0]);
+
+        $pool = (new \ReflectionProperty(\Workerman\Http\Client::class, '_connectionPool'))->getValue($client);
+        $this->assertInstanceOf(
+            \Workerman\Http\ConnectionPool::class,
+            $pool,
+            'workerman/http-client drift: Client::$_connectionPool no longer holds a ConnectionPool — closeHttpClient() and this sentinel must move together.'
+        );
+
+        $idle = (new \ReflectionProperty(\Workerman\Http\ConnectionPool::class, 'idle'))->getValue($pool);
+        $this->assertIsArray($idle, 'workerman/http-client drift: ConnectionPool::$idle is no longer an array — closeHttpClient() and this sentinel must move together.');
+        $this->assertSame([], $idle, 'a freshly built vendor client starts with an empty idle set');
+    }
+
     // ---------------------------------------------------------------------
     // Redirect refusal — a response-named Location must never be dialed with
     // the Api-Key / Bearer headers riding along. The credential-custody law

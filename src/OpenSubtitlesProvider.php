@@ -2578,7 +2578,11 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * the pool's own timeout timer, after which that timer deletes itself
      * and the client is garbage. Should a future vendor version reshape
      * these internals, this degrades to exactly that self-reaping, never to
-     * an error.
+     * an error — and that degradation is watched: the vendor property names
+     * this walks through are pinned by a reflection sentinel in
+     * {@see \Phlix\PluginOpenSubtitles\Tests\OpenSubtitlesProviderTest::test_close_http_client_reflection_sentinel_resolves_the_installed_vendor_internals()},
+     * so a release that renames or reshapes them must redden on CI before
+     * this can go silently inert.
      *
      * @return int Number of idle sockets closed.
      *
