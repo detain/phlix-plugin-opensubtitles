@@ -217,6 +217,18 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     private const HASH_CHUNK_SIZE = 65536;
 
     /**
+     * Cap on {@see self::$movieHashMemo} entries.
+     *
+     * The memo exists to absorb repeat hashing of the working set (contract
+     * retries, and the per-item hash-miss that makes the fallback flow pay a
+     * second filename search), not to cache a whole media library in a
+     * resident worker. On overflow the cache is cleared wholesale — coarse
+     * but predictable, bounding the footprint to a few tens of KiB instead
+     * of letting it grow with every path ever scanned.
+     */
+    private const MOVIE_HASH_MEMO_MAX = 512;
+
+    /**
      * Contact identity appended to the outgoing User-Agent.
      *
      * OpenSubtitles' API terms require a descriptive User-Agent that carries a
@@ -433,6 +445,16 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * Cached result of {@see self::pluginVersion()} for the process lifetime.
      */
     private static ?string $cachedPluginVersion = null;
+
+    /**
+     * Per-path memo of computed moviehashes, validated against the fstat
+     * stamp of the open handle on every call (see
+     * {@see self::computeMovieHash()}). Bounded by
+     * {@see self::MOVIE_HASH_MEMO_MAX}; only non-empty hashes are stored.
+     *
+     * @var array<string, array{size: int, mtime: int, change_time: int, hash: string}>
+     */
+    private static array $movieHashMemo = [];
 
     /**
      * @param string      $apiKey    OpenSubtitles API key.
@@ -2909,12 +2931,31 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *
      * It is NOT a cryptographic digest — it deliberately ignores the middle of
      * the file so that two identical media files hash identically without
-     * reading gigabytes. Reference & test vectors:
-     * https://trac.opensubtitles.org/projects/opensubtitles/wiki/HashSourceCodes
+     * reading gigabytes. Reference & test vectors: the OpenSubtitles trac
+     * wiki page (since taken offline) as pinned on the Internet Archive at
+     * https://web.archive.org/web/20241209/https://trac.opensubtitles.org/projects/opensubtitles/wiki/HashSourceCodes
      * (e.g. breakdance.avi, size 12909756 → `8e245d9679d31e12`).
      *
      * 64-bit unsigned arithmetic is done with split 32-bit halves so it is exact
      * on any platform and never promotes to float on overflow.
+     *
+     * The file's size and timestamps come from `fstat()` on the same handle
+     * that is read, so the validation stamp, the size seed and the seek offset
+     * cannot disagree through a check-then-read race, and `fopen()` failing
+     * (missing, unreadable, permission revoked since a previous call) is the
+     * readability law — no separate `is_file()`/`is_readable()`/`filesize()`
+     * stat trio to collapse. Successful results are memoized per path, keyed
+     * against that fstat stamp: a repeat call for an unchanged file costs an
+     * open/stat/close with no data read. Replacements and appends change at
+     * least one stamp element and recompute; the accepted residual is an
+     * in-place content rewrite that lands in the same clock second on the
+     * same size and preserves timestamps (second-granularity stat), which the
+     * memo cannot see — the same window every stat-keyed file cache has.
+     *
+     * Hosted on Swoole the file layer stays unhooked (SWOOLE_HOOK_FILE off,
+     * see the phlix-server deployment), so the first read of a slow-mount
+     * (NFS/FUSE) file still blocks the worker's event loop. The memoization
+     * above bounds repeat exposure per path; the risk is documented-accepted.
      *
      * @param string $filePath Absolute path to the media file.
      *
@@ -2925,17 +2966,43 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      */
     public static function computeMovieHash(string $filePath): string
     {
-        if (!is_file($filePath) || !is_readable($filePath)) {
-            return '';
-        }
-
-        $size = filesize($filePath);
-        if ($size === false || $size < self::HASH_CHUNK_SIZE) {
-            return '';
-        }
-
-        $handle = fopen($filePath, 'rb');
+        // Suppress fopen's warning: a missing or unreadable path is a normal
+        // '' outcome here, and the readability check lives in this call.
+        $handle = @fopen($filePath, 'rb');
         if ($handle === false) {
+            return '';
+        }
+
+        $stat = fstat($handle);
+        // The stat structure is fixed-shape: mode/size/mtime/ctime are always
+        // present ints when fstat succeeds; only the regular-file test can
+        // reject (directories, fifos, devices, or a failed stat).
+        if ($stat === false || (($stat['mode'] & 0170000) !== 0100000)) {
+            fclose($handle);
+            return '';
+        }
+
+        $size = $stat['size'];
+        $mtime = $stat['mtime'];
+        // 'ctime' is the inode CHANGE time on POSIX (metadata writes count);
+        // it is the stamp that notices a same-name replacement even when the
+        // mover preserved the payload's mtime.
+        $changeTime = $stat['ctime'];
+
+        $memoHit = self::$movieHashMemo[$filePath] ?? null;
+        if (
+            $memoHit !== null
+            && $memoHit['size'] === $size
+            && $memoHit['mtime'] === $mtime
+            && $memoHit['change_time'] === $changeTime
+        ) {
+            fclose($handle);
+
+            return $memoHit['hash'];
+        }
+
+        if ($size < self::HASH_CHUNK_SIZE) {
+            fclose($handle);
             return '';
         }
 
@@ -2969,7 +3036,20 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             }
         }
 
-        return sprintf('%08x%08x', $high, $low);
+        $hash = sprintf('%08x%08x', $high, $low);
+
+        if (count(self::$movieHashMemo) >= self::MOVIE_HASH_MEMO_MAX) {
+            self::$movieHashMemo = [];
+        }
+
+        self::$movieHashMemo[$filePath] = [
+            'size' => $size,
+            'mtime' => $mtime,
+            'change_time' => $changeTime,
+            'hash' => $hash,
+        ];
+
+        return $hash;
     }
 
     /**

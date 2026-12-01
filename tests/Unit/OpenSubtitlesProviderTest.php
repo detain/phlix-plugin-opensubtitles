@@ -1807,6 +1807,48 @@ final class OpenSubtitlesProviderTest extends TestCase
         }
     }
 
+    /**
+     * Memoization contract: the first call for a path computes and stores the
+     * hash under its fstat stamp (a miss), the second call is served from the
+     * memo (a hit), and growing the file changes the size stamp so the hash is
+     * recomputed (invalidation). The all-zero fixtures keep the expected
+     * values derivable: hash == size (131072 = 0x20000, 131073 = 0x20001).
+     * The memo is process-global, so the test resets it on entry and exit to
+     * keep test order from leaking.
+     */
+    public function test_compute_hash_is_memoized_and_invalidated_by_the_size_stamp(): void
+    {
+        $file = $this->makeFixture(str_repeat("\0", 131072));
+        $memo = new \ReflectionProperty(OpenSubtitlesProvider::class, 'movieHashMemo');
+        $memo->setAccessible(true);
+
+        try {
+            $memo->setValue(null, []);
+
+            $this->assertSame('0000000000020000', OpenSubtitlesProvider::computeMovieHash($file));
+
+            $entry = $memo->getValue(null)[$file] ?? null;
+            $this->assertIsArray($entry, 'the miss must leave a memo entry for the path');
+            $this->assertSame(131072, $entry['size']);
+            $this->assertSame('0000000000020000', $entry['hash']);
+
+            // Hit: same path, same stamp — served from the memo, same value.
+            $this->assertSame('0000000000020000', OpenSubtitlesProvider::computeMovieHash($file));
+
+            // Invalidate: an append changes the size stamp, so the hash is
+            // recomputed rather than served stale.
+            $this->assertSame(1, file_put_contents($file, "\0", FILE_APPEND));
+            $this->assertSame('0000000000020001', OpenSubtitlesProvider::computeMovieHash($file));
+
+            $entry = $memo->getValue(null)[$file] ?? null;
+            $this->assertIsArray($entry, 'the recompute must refresh the memo entry');
+            $this->assertSame(131073, $entry['size']);
+        } finally {
+            $memo->setValue(null, []);
+            unlink($file);
+        }
+    }
+
     // ---------------------------------------------------------------------
     // SubtitleDownload DTO / exception
     // ---------------------------------------------------------------------
