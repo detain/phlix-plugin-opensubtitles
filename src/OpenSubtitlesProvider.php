@@ -142,6 +142,17 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     private const DOWNLOAD_LINK_TRUST_DOMAINS = ['opensubtitles.com', 'opensubtitles.org'];
 
     /**
+     * Environment variable an operator sets to the path of a PEM CA bundle to
+     * use as the trust anchor for this plugin's HTTPS dials. The naming and
+     * posture mirror phlix-hub's `PHLIX_FEDERATION_CA_BUNDLE`: the variable
+     * SELECTS a trust anchor, it never weakens verification, and a configured
+     * bundle that cannot be read fails loud at client build time
+     * ({@see self::strictTlsContext()}) rather than silently degrading to the
+     * system store.
+     */
+    private const CA_BUNDLE_ENV = 'PHLIX_OPENSUBTITLES_CA_BUNDLE';
+
+    /**
      * Default language code when not configured.
      */
     private const DEFAULT_LANGUAGE = 'en';
@@ -2060,10 +2071,23 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * because redirects are refused outright at the transport
      * (`allow_redirects` max 0 in {@see httpRequest()}) — a followed hop
      * would replay these headers to whatever host the response names.
+     *
+     * The host is case-folded before comparison — DNS names are
+     * case-insensitive, and BOTH trust predicates (this one and
+     * {@see isTrustedDownloadLink()}) normalize identically, so one spelling
+     * of a host can never receive a credential decision that depends on
+     * which predicate consults it. (Exact-case comparison here was fail-safe
+     * only while this predicate was withhold-only; symmetric normalization
+     * keeps it safe if it ever gates a grant.)
      */
     private static function isApiOrigin(string $url): bool
     {
-        return parse_url($url, PHP_URL_HOST) === self::API_HOST;
+        $host = parse_url($url, PHP_URL_HOST);
+        if (!is_string($host) || $host === '') {
+            return false;
+        }
+
+        return strtolower($host) === self::API_HOST;
     }
 
     /**
@@ -2397,11 +2421,26 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * therefore carry its own identity, which is why clients are built per
      * target host ({@see httpClientFor()}) instead of sharing one.
      *
-     * @return array{verify_peer:bool,verify_peer_name:bool,allow_self_signed:bool,peer_name:string,server_name:string}
+     * Crypto floor: `crypto_method` restricts negotiation to TLS 1.2/1.3 and
+     * `min_proto_version` states the floor the way the stream layer has
+     * enforced it since PHP 7.2 — the security posture never rests on
+     * whatever protocol floor an OpenSSL or php.ini default happens to carry.
+     *
+     * Trust anchor: by default the context carries NO `cafile`, so the
+     * wrapper falls back to the openssl.cafile / openssl.capath php.ini
+     * entries and the system store. An operator behind a private CA sets
+     * {@see CA_BUNDLE_ENV} to a PEM bundle — that SELECTS a trust anchor, it
+     * never weakens verification, and a configured-but-unreadable bundle
+     * fails loud here (at client build, before any credential leaves the
+     * process) rather than silently degrading to a different trust root.
+     *
+     * @return array{verify_peer:bool,verify_peer_name:bool,allow_self_signed:bool,peer_name:string,server_name:string,crypto_method:int,min_proto_version:int,cafile?:string}
+     *
+     * @throws OpenSubtitlesException When {@see CA_BUNDLE_ENV} names a bundle that cannot be read.
      */
     private static function strictTlsContext(string $peerHost): array
     {
-        return [
+        $ssl = [
             'verify_peer' => true,
             'verify_peer_name' => true,
             'allow_self_signed' => false,
@@ -2409,7 +2448,28 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             'peer_name' => $peerHost,
             // ... and the SNI identity sent in the ClientHello.
             'server_name' => $peerHost,
+            // TLS 1.2 or TLS 1.3 only; never anything older.
+            'crypto_method' => STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT | STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT,
+            'min_proto_version' => STREAM_CRYPTO_PROTO_TLSv1_2,
         ];
+
+        $caBundle = getenv(self::CA_BUNDLE_ENV);
+        if (is_string($caBundle) && $caBundle !== '') {
+            if (!is_file($caBundle) || !is_readable($caBundle)) {
+                // Fail loud, never degrade: falling back to the system store
+                // behind an operator-named anchor would either fail confusingly
+                // later or, worse, succeed against a different trust root.
+                throw new OpenSubtitlesException(
+                    self::CA_BUNDLE_ENV . ' is set to "' . $caBundle
+                    . '" but no readable file exists there — refusing to build an HTTP client'
+                    . ' rather than falling back to the system trust store.',
+                );
+            }
+
+            $ssl['cafile'] = $caBundle;
+        }
+
+        return $ssl;
     }
 
     /**
@@ -2441,7 +2501,8 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * live request's client away; the next admission after those requests
      * settle trims the map back to the cap.
      *
-     * @throws OpenSubtitlesException When the URL carries no host to verify.
+     * @throws OpenSubtitlesException When the URL carries no host to verify,
+     *     or when {@see CA_BUNDLE_ENV} names a CA bundle that cannot be read.
      */
     private function httpClientFor(string $url): Client
     {

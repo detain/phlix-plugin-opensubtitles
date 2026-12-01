@@ -1519,6 +1519,121 @@ final class OpenSubtitlesProviderTest extends TestCase
         $method->invoke($provider, 'not-a-url');
     }
 
+    /**
+     * phlix-opensubtitles-027: the ssl context must state its crypto floor
+     * explicitly — negotiation restricted to TLS 1.2/1.3 by `crypto_method`
+     * and floored at TLS 1.2 by `min_proto_version` — so the posture never
+     * rests on whatever protocol default an OpenSSL or php.ini carries.
+     * With the CA env unset the system store stays the trust anchor: no
+     * `cafile` key is present.
+     */
+    public function test_strict_tls_context_sets_tls_crypto_floor(): void
+    {
+        putenv('PHLIX_OPENSUBTITLES_CA_BUNDLE');
+
+        $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'strictTlsContext');
+        $method->setAccessible(true);
+
+        /** @var array<string, mixed> $ctx */
+        $ctx = $method->invoke(null, 'api.opensubtitles.com');
+
+        $this->assertSame(
+            STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT | STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT,
+            $ctx['crypto_method'] ?? null,
+            'negotiation must be pinned to TLS 1.2/1.3, never to ambient defaults',
+        );
+        $this->assertSame(STREAM_CRYPTO_PROTO_TLSv1_2, $ctx['min_proto_version'] ?? null);
+        $this->assertArrayNotHasKey('cafile', $ctx, 'an unset CA env keeps the system store as the default anchor');
+    }
+
+    /**
+     * phlix-opensubtitles-027 (cafile half): PHLIX_OPENSUBTITLES_CA_BUNDLE
+     * SELECTS a trust anchor (mirroring phlix-hub's PHLIX_FEDERATION_CA_BUNDLE
+     * posture) — it never weakens verification: the strict flags and the
+     * crypto floor ride along with it.
+     */
+    public function test_strict_tls_context_selects_operator_ca_bundle(): void
+    {
+        $bundle = tempnam(sys_get_temp_dir(), 'phlix_os_ca_');
+        $this->assertIsString($bundle);
+
+        $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'strictTlsContext');
+        $method->setAccessible(true);
+
+        try {
+            putenv('PHLIX_OPENSUBTITLES_CA_BUNDLE=' . $bundle);
+
+            /** @var array<string, mixed> $ctx */
+            $ctx = $method->invoke(null, 'api.opensubtitles.com');
+
+            $this->assertSame($bundle, $ctx['cafile'] ?? null, 'a readable configured bundle pins the anchor');
+            $this->assertTrue($ctx['verify_peer'] ?? false, 'anchor selection never relaxes verification');
+            $this->assertFalse($ctx['allow_self_signed'] ?? true);
+            $this->assertSame(
+                STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT | STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT,
+                $ctx['crypto_method'] ?? null,
+            );
+        } finally {
+            putenv('PHLIX_OPENSUBTITLES_CA_BUNDLE');
+            unlink($bundle);
+        }
+    }
+
+    /**
+     * phlix-opensubtitles-027 (fail-loud half): a configured bundle that
+     * cannot be read must abort the client build LOUD, naming the env and
+     * the path — never silently degrade to the system trust store behind the
+     * operator's anchor.
+     */
+    public function test_strict_tls_context_refuses_unreadable_ca_bundle_loud(): void
+    {
+        $missing = sys_get_temp_dir() . '/phlix_os_ca_absent_' . bin2hex(random_bytes(6)) . '.pem';
+
+        $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'strictTlsContext');
+        $method->setAccessible(true);
+
+        try {
+            putenv('PHLIX_OPENSUBTITLES_CA_BUNDLE=' . $missing);
+
+            try {
+                $method->invoke(null, 'api.opensubtitles.com');
+                $this->fail('an unreadable configured bundle must throw, not fall back to the system store');
+            } catch (OpenSubtitlesException $e) {
+                $this->assertStringContainsString('PHLIX_OPENSUBTITLES_CA_BUNDLE', $e->getMessage());
+                $this->assertStringContainsString($missing, $e->getMessage());
+            }
+        } finally {
+            putenv('PHLIX_OPENSUBTITLES_CA_BUNDLE');
+        }
+    }
+
+    /**
+     * phlix-opensubtitles-025: both host-trust predicates must normalize
+     * identically. isApiOrigin case-folds like isTrustedDownloadLink, so one
+     * spelling of a host can never receive opposite credential decisions
+     * depending on which predicate consults it. The fold keeps the boundary
+     * strict: mixed-case look-alike prefixes, foreign hosts, and unparseable
+     * or empty hosts all remain foreign — the credential-withholding law
+     * (the API origin alone sees the consumer key) is unchanged in polarity.
+     */
+    public function test_is_api_origin_case_folds_the_host_and_keeps_the_boundary_strict(): void
+    {
+        $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'isApiOrigin');
+        $method->setAccessible(true);
+
+        $grants = static fn (string $url): bool => (bool) $method->invoke(null, $url);
+
+        $this->assertTrue($grants('https://api.opensubtitles.com/api/v1/login'), 'canonical spelling admits credentials');
+        $this->assertTrue($grants('https://API.OpenSubtitles.com/api/v1/login'), 'mixed case is the same host');
+        $this->assertTrue($grants('https://API.OPENSUBTITLES.COM/'), 'full-upper is the same host');
+
+        $this->assertFalse($grants('https://API.OpenSubtitles.com.ATTACKER.example/x'), 'mixed-case look-alike prefix stays foreign');
+        $this->assertFalse($grants('https://EVIL-OPENSUBTITLES.COM/x'), 'mixed-case apex look-alike stays foreign');
+        $this->assertFalse($grants('https://Other-Host.Example/'), 'foreign hosts never fold into the API origin');
+        $this->assertFalse($grants('not-a-url'), 'unparseable URLs fail closed');
+        $this->assertFalse($grants('https:///x'), 'empty host fails closed');
+    }
+
     // ---------------------------------------------------------------------
     // Default headers (User-Agent derived from plugin.json)
     // ---------------------------------------------------------------------
