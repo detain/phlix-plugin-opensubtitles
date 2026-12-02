@@ -317,7 +317,7 @@ final class OpenSubtitlesProviderTest extends TestCase
     // the Bearer token must be asserted on the wire, its expires_in deadline
     // honored, an HTTP 401 on an authenticated call must trigger exactly one
     // forced re-auth + retry, and only CONFIRMED credential rejection may
-    // stay latched for the whole cycle (transient failures retry, throttled
+    // stay set for the whole cycle (transient failures retry, throttled
     // to one login per business call).
     // ---------------------------------------------------------------------
 
@@ -520,7 +520,8 @@ final class OpenSubtitlesProviderTest extends TestCase
      * method's own docblock promises: bounded wait, warn, render the
      * once-per-process fault, PROCEED ANONYMOUSLY (no throw). After the
      * outer login returns, the finally-release of the marker and the
-     * loginAttempted/token latch are pinned too (single login dial total).
+     * loginAttempted flag and token storage are pinned too (single login
+     * dial total).
      */
     public function test_concurrent_caller_coalesces_to_one_login_dial_and_the_expired_waiter_proceeds_anonymously(): void
     {
@@ -620,7 +621,7 @@ final class OpenSubtitlesProviderTest extends TestCase
         );
 
         // ... and the outer flow completed normally: the finally released
-        // the marker, caller 1's login latched its token, and the business
+        // the marker, caller 1's login stored its token, and the business
         // call rode it — coalescing held across the whole flow.
         $flight = new \ReflectionProperty(OpenSubtitlesProvider::class, 'loginInFlight');
         $flight->setAccessible(true);
@@ -630,7 +631,7 @@ final class OpenSubtitlesProviderTest extends TestCase
         );
         $this->assertTrue(
             $this->privateProperty($provider, 'loginAttempted') === true,
-            'the latch stays armed for the enable cycle after a successful login',
+            'loginAttempted stays set for the enable cycle after a successful login',
         );
         $this->assertTrue($provider->isLoggedIn());
         $this->assertSame('Bearer tok-coalesced', $history[1]['headers']['Authorization'] ?? null);
@@ -645,8 +646,9 @@ final class OpenSubtitlesProviderTest extends TestCase
      * another caller's login has released the in-flight marker, a late
      * waiter's ensureConnected must return quietly at the REAL production
      * bound — no wait ran, so no timeout warning, no fault report, and no
-     * second login dial — while the latch (loginAttempted true, token not
-     * yet delivered) keeps it from racing ahead into a duplicate login.
+     * second login dial — while the flag staying set (loginAttempted true,
+     * token not yet delivered) keeps it from racing ahead into a duplicate
+     * login.
      */
     public function test_login_waiter_returns_silently_when_the_marker_settles_before_it_awaits(): void
     {
@@ -668,7 +670,7 @@ final class OpenSubtitlesProviderTest extends TestCase
                 // The event loop settles caller 1's login before caller 2
                 // checks (no nap is needed on a single-threaded host to
                 // reach this arm): release the marker, leave the token not
-                // yet latched, then run caller 2 at the DEFAULT bound.
+                // yet stored, then run caller 2 at the DEFAULT bound.
                 $this->setPrivateProperty($provider, 'loginInFlight', false);
                 $ensure->invoke($provider);
             }
@@ -687,9 +689,9 @@ final class OpenSubtitlesProviderTest extends TestCase
         $provider->onEnable($this->containerFor($logger));
         $this->assertSame([], $provider->searchByImdbIdRaw('tt1'));
 
-        // Caller 2 coalesced onto the latch: loginAttempted is true and no
-        // token is latched YET, so it returned silently instead of awaiting
-        // or dialing. No warning, no fault report at all:
+        // Caller 2 coalesced onto the running login: loginAttempted is true
+        // and no token is stored YET, so it returned silently instead of
+        // awaiting or dialing. No warning, no fault report at all:
         $this->assertSame([], $logger->warnings, 'a settled wait logs no timeout warning');
         $this->assertFalse(
             (new \ReflectionProperty(OpenSubtitlesProvider::class, 'coopFaultReported'))->getValue(),
@@ -697,7 +699,7 @@ final class OpenSubtitlesProviderTest extends TestCase
         );
 
         // And the flow totals stay one-login-one-business-call, with the
-        // outer login still latching its token afterwards.
+        // outer login still storing its token afterwards.
         $this->assertCount(2, $history, 'the settled waiter must not dial anything extra');
         $this->assertTrue($provider->isLoggedIn());
         $this->assertSame('Bearer tok-settled', $history[1]['headers']['Authorization'] ?? null);
@@ -709,14 +711,14 @@ final class OpenSubtitlesProviderTest extends TestCase
      * S-opensub-02 (carry-forward law from the S-opensub-01 verdict): the
      * token shape that made 33b5718 absolute-terminate the guard — a
      * trailing line feed under a bare-$ preg. Pinned as behavior: 'tok' +
-     * "\n" is REFUSED, never latched, its value never echoed to the log,
+     * "\n" is REFUSED, never stored, its value never echoed to the log,
      * and the follow-up call goes out with NO Authorization header at all
      * (authHeaders() omits it while the token is null). Two-sided half: a
-     * legitimate 2048-char printable-ASCII token still latches VERBATIM at
-     * the cap boundary and rides `Bearer` byte-identical, and the refusal
+     * legitimate 2048-char printable-ASCII token is still stored VERBATIM
+     * at the cap boundary and rides `Bearer` byte-identical, and the refusal
      * is classified transient so the retry dials exactly once more.
      */
-    public function test_trailing_line_feed_token_is_refused_never_latched_and_never_rides_the_header(): void
+    public function test_trailing_line_feed_token_is_refused_never_stored_and_never_rides_the_header(): void
     {
         $provider = $this->providerWithCredentials();
 
@@ -736,12 +738,12 @@ final class OpenSubtitlesProviderTest extends TestCase
 
         $this->assertSame([], $provider->searchByImdbIdRaw('tt1'));
 
-        $this->assertFalse($provider->isLoggedIn(), 'a trailing-LF token must never be latched');
+        $this->assertFalse($provider->isLoggedIn(), 'a trailing-LF token must never be stored');
         $this->assertNull($this->privateProperty($provider, 'sessionToken'));
         $this->assertNull($this->privateProperty($provider, 'tokenDeadlineNs'));
         $this->assertTrue(
             $this->privateProperty($provider, 'loginAttempted') === false,
-            'a malformed token is transient, not a confirmed rejection: the latch releases',
+            'a malformed token is transient, not a confirmed rejection: loginAttempted is cleared',
         );
 
         $this->assertCount(
@@ -767,7 +769,7 @@ final class OpenSubtitlesProviderTest extends TestCase
         );
 
         // Two-sided half: the next call retries (transient classification)
-        // and a valid 2048-char token latches verbatim and rides unchanged.
+        // and a valid 2048-char token is stored verbatim and rides unchanged.
         $this->assertSame([], $provider->searchByImdbIdRaw('tt2'));
 
         $this->assertTrue($provider->isLoggedIn());
@@ -777,7 +779,7 @@ final class OpenSubtitlesProviderTest extends TestCase
         $this->assertCount(
             2,
             array_filter($history, static fn (array $h): bool => str_ends_with($h['url'], '/login')),
-            'a refused token permits exactly one further dial, and that dial may latch',
+            'a refused token permits exactly one further dial, and that dial may store its token',
         );
     }
 
@@ -873,7 +875,7 @@ final class OpenSubtitlesProviderTest extends TestCase
     }
 
     /**
-     * A transient login failure (5xx / transport throw) must NOT stay latched
+     * A transient login failure (5xx / transport throw) must NOT stay set
      * for the whole enable cycle — the next call gets one retry.
      */
     public function test_transient_login_failure_is_retried_on_next_call(): void
@@ -901,10 +903,10 @@ final class OpenSubtitlesProviderTest extends TestCase
 
     /**
      * Conversely, a CONFIRMED credential rejection (login HTTP 401) stays
-     * latched: dead credentials must not storm the login endpoint once per
+     * set: dead credentials must not storm the login endpoint once per
      * business call. Two searches, one login POST.
      */
-    public function test_confirmed_credential_rejection_stays_latched(): void
+    public function test_confirmed_credential_rejection_stays_set(): void
     {
         $provider = $this->providerWithCredentials();
 
@@ -928,10 +930,10 @@ final class OpenSubtitlesProviderTest extends TestCase
      * OSB-1: credentials that cannot be JSON-encoded (invalid UTF-8) must
      * refuse the login POST LOCALLY — no `(string) false` empty body on the
      * wire — log an honest cause that never echoes the secret, and leave the
-     * {@see OpenSubtitlesProvider::$loginAttempted} latch open: the API never
+     * {@see OpenSubtitlesProvider::$loginAttempted} flag clear: the API never
      * judged these credentials, so this is not a confirmed rejection.
      */
-    public function test_unencodable_credentials_refuse_login_post_with_honest_log_and_no_latch(): void
+    public function test_unencodable_credentials_refuse_login_post_with_honest_log_and_no_flag_set(): void
     {
         $logger = $this->warningRecorder();
         $secret = "CANARY-secret-\xB1\xFF";
@@ -958,7 +960,7 @@ final class OpenSubtitlesProviderTest extends TestCase
         $this->assertFalse($provider->isLoggedIn());
 
         $latch = new \ReflectionProperty(OpenSubtitlesProvider::class, 'loginAttempted');
-        $this->assertFalse($latch->getValue($provider), 'a local encode refusal must not latch the login');
+        $this->assertFalse($latch->getValue($provider), 'a local encode refusal must not set the login flag');
 
         $causes = array_values(array_filter(
             $logger->warnings,
@@ -1268,7 +1270,7 @@ final class OpenSubtitlesProviderTest extends TestCase
 
         $history = [];
         $this->installFakeTransport($provider, [
-            // First call: the login fails transiently (5xx un-latches the login
+            // First call: the login fails transiently (5xx clears the login
             // flag), then the search itself is rate-limited and latches the
             // window. A credentialed provider would otherwise re-dial /login on
             // the next business call.
@@ -1314,8 +1316,8 @@ final class OpenSubtitlesProviderTest extends TestCase
 
         $history = [];
         $this->installFakeTransport($provider, [
-            // First call: the login fails transiently (5xx un-latches the
-            // login flag), then the search itself is rate-limited and latches
+            // First call: the login fails transiently (5xx clears the login
+            // flag), then the search itself is rate-limited and latches
             // the window — the exact state a guard-after-connect entry leaks.
             self::response(503, '{"message":"upstream unavailable"}'),
             self::response(429, '{"message":"slow down"}', ['Retry-After' => '120']),
@@ -5410,10 +5412,10 @@ final class OpenSubtitlesProviderTest extends TestCase
      * also valid behavior") and asserted only isLoggedIn() — it stayed
      * green even if login regressed to throwing. Pinned to exactly one
      * outcome: ensureConnected RETURNS, the provider stays anonymous, the
-     * transient failure UNLATCHES loginAttempted, the backoff ladder is at
+     * transient failure CLEARS loginAttempted, the backoff ladder is at
      * its first strike (1 strike / 0 skips — the next call may dial, which
      * is the observable difference from a confirmed rejection, pinned by
-     * test_confirmed_credential_rejection_stays_latched), and the fault is
+     * test_confirmed_credential_rejection_stays_set), and the fault is
      * warned exactly once. The two-sided half then drives the retry: with
      * a healthy transport the very next call logs in.
      */
@@ -5446,7 +5448,7 @@ final class OpenSubtitlesProviderTest extends TestCase
         $this->assertFalse($provider->isLoggedIn(), 'a failed login must leave the provider anonymous');
         $this->assertTrue(
             $this->privateProperty($provider, 'loginAttempted') === false,
-            'a transport failure is transient: the latch must release for a retry',
+            'a transport failure is transient: loginAttempted must be cleared for a retry',
         );
         $this->assertTrue(
             $this->privateProperty($provider, 'loginTransientStrikes') === 1,
@@ -6642,9 +6644,13 @@ final class OpenSubtitlesProviderTest extends TestCase
 
     /**
      * Prose-finality gate (finding 048): the five locked surfaces of this
-     * plugin carry exactly one winner for every spelling pair, and the
-     * login-flag prose speaks only in plain set/cleared terms. The scan
-     * list and the needle list are both pinned so this assertion cannot be
+     * plugin carry exactly one winner for every spelling pair, the
+     * login-flag prose speaks only in plain set/cleared terms, and the
+     * token-capture prose speaks only in stored/captured terms. Latch
+     * vocabulary remains deliberately for the two mechanisms that latch:
+     * the rate/quota deferral windows and the coop-fault one-shot — so no
+     * blanket latch needle is (or may be) part of this gate. The scan list
+     * and the needle list are both pinned so this assertion cannot be
      * silently emptied, and each needle is built by concatenation so this
      * file's own source never holds it as a contiguous literal.
      */
