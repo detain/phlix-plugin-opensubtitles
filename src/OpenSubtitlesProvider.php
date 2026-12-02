@@ -174,14 +174,16 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     private const DEFAULT_LANGUAGE = 'en';
 
     /**
-     * Exact aliases from estate BCP-47-style codes to the OpenSubtitles
+     * Case-folded aliases from estate BCP-47-style codes to the OpenSubtitles
      * language domain. OpenSubtitles filters by its own set (ISO 639-1 plus
      * legacy specials such as `pb` for Brazilian Portuguese); a raw `pt-BR`
-     * filter silently matches nothing there.
+     * filter silently matches nothing there. Keys are lowercase because
+     * {@see languageFilter()} folds the looked-up code before matching — the
+     * alias hits whatever casing the host carries (finding 038).
      *
      * @var array<string, string>
      */
-    private const LANGUAGE_ALIASES = ['pt-BR' => 'pb'];
+    private const LANGUAGE_ALIASES = ['pt-br' => 'pb'];
 
     /**
      * Preferred subtitle format when not configured.
@@ -1415,6 +1417,18 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     {
         $this->ensureEnabled();
 
+        // Routing law (finding 032): a candidate this provider never issued is
+        // malformed caller state — downloading it would spend OpenSubtitles
+        // quota on a file only some other provider named. Refuse locally,
+        // before any dial, symmetric with the id gate below and with
+        // ensureEnabled()'s configuration refusals.
+        if ($candidate->provider !== self::SOURCE_NAME) {
+            throw new OpenSubtitlesException(
+                'OpenSubtitles download rejected: candidate is from provider \''
+                    . self::safeMessageExcerpt($candidate->provider) . '\', not \'' . self::SOURCE_NAME . '\'',
+            );
+        }
+
         // The candidate's download id is a string; a bare `(int)` cast would
         // saturate an over-long digit run to PHP_INT_MAX and truncate a
         // digit-prefixed string to its prefix — positive ids that pass
@@ -1479,7 +1493,11 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     /**
      * Low-level search for subtitles matching the given IMDb ID.
      *
-     * @param string $imdbId         IMDb ID (e.g. "tt1234567").
+     * @param string $imdbId         IMDb ID — digits with an optional `tt`
+     *                               prefix, either casing; canonicalized at
+     *                               the request boundary exactly like the
+     *                               contract entry (an id in no valid spelling
+     *                               fails loud before any dial).
      * @param string $language       OpenSubtitles-domain language code, sent to
      *                               the API VERBATIM. Unlike the contract search
      *                               entries, this low-level `*Raw` call does not
@@ -1517,7 +1535,8 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *
      * Results carry the API first page only (see the searchSubtitles() pagination law).
      *
-     * @throws OpenSubtitlesException When the search fails.
+     * @throws OpenSubtitlesException When the IMDb ID is malformed, or the
+     *                                search transport/HTTP fails.
      *
      * @since 0.1.0
      */
@@ -1527,6 +1546,13 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         $subtitleFormat = $subtitleFormat ?: $this->format;
 
         $this->ensureEnabled();
+
+        // Same request-boundary gate the contract entry enforces (finding
+        // 036, mirrors searchByImdbId()): an id that is not an IMDb ID in any
+        // spelling fails loud BEFORE any dial instead of round-tripping the
+        // API as a silent-empty search the caller would cache as truth; a
+        // prefix-less digit id canonicalizes to the `tt` form the API matches.
+        $imdbId = self::canonicalImdbId($imdbId);
 
         // Fail-fast on a latched rate window BEFORE any dial (login included),
         // mirroring downloadRaw(): a deferred search must never re-post /login
@@ -1983,6 +2009,15 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             // this single re-issue; a second 401 falls through to the failure
             // mapper below.
             if ($linkResponse['status'] === 401 && $this->attemptReauthAfter401()) {
+                // Decision (finding 044): this retry leg deliberately does NOT
+                // re-run guardDownloadNotDeferred(). The guard ran moments
+                // before the first POST, and the only dial since was the
+                // re-auth login itself — whose 429 arm throws out of
+                // attemptReauthAfter401() (mapped to this call's failure by
+                // the catch below) so this leg never dials into a freshly
+                // declared window; a 401 itself carries no quota or rate
+                // window to arm. The pinned one-shot budget above bounds the
+                // extra request to exactly this shape.
                 $linkResponse = $this->httpRequest(
                     'POST',
                     self::API_BASE . 'download',
@@ -2196,9 +2231,17 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      */
     private static function looksLikeQuotaMessage(string $message): bool
     {
+        // The allowed+download phrasing is a budget-exhaustion idiom ("you
+        // have downloaded your allowed N subtitles"), not a permission one.
+        // A per-file "not allowed for this file" error (e.g. a VIP-gated
+        // file, finding 034) shares both words but names no exhaustion —
+        // labeled quota it would poison the caller's quota state with a
+        // false window. The per-file phrasing excludes that arm.
         return stripos($message, 'quota') !== false
             || stripos($message, 'download limit') !== false
-            || (stripos($message, 'allowed') !== false && stripos($message, 'download') !== false);
+            || (stripos($message, 'allowed') !== false
+                && stripos($message, 'download') !== false
+                && stripos($message, 'for this file') === false);
     }
 
     /**
@@ -3432,6 +3475,10 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *
      * The real API returns `imdb_id` as a JSON NUMBER (e.g. `133093` for
      * `tt0133093`); it is re-padded to at least 7 digits and `tt`-prefixed.
+     * Digit strings pass through the range-checked {@see intOrNull()} parser
+     * like every other id leg (finding 047): a bare `(int)` cast saturated an
+     * over-long digit run to PHP_INT_MAX and would fabricate a bogus `tt` id
+     * from garbage; out-of-range digit runs normalize to null instead.
      *
      * @param mixed $rawImdbId Raw `feature_details.imdb_id` value from the API.
      *
@@ -3443,7 +3490,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     {
         $number = match (true) {
             is_int($rawImdbId) => $rawImdbId,
-            is_string($rawImdbId) && ctype_digit($rawImdbId) => (int) $rawImdbId,
+            is_string($rawImdbId) && ctype_digit($rawImdbId) => self::intOrNull($rawImdbId),
             default => null,
         };
 
@@ -3710,12 +3757,12 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * filter value, or null when no filter should be applied (empty list).
      *
      * Host-side codes (estate BCP-47-style, e.g. `en-US`, `pt-BR`) are mapped
-     * into the OpenSubtitles language domain before they are sent: an exact
-     * {@see LANGUAGE_ALIASES} hit wins (so `pt-BR` becomes the legacy `pb`),
-     * otherwise a region subtag is stripped (`en-US` queries `en`). Plain
-     * codes pass through untouched. The filter the host asked for is thus
-     * honored in the provider's own vocabulary instead of silently matching
-     * nothing.
+     * into the OpenSubtitles language domain before they are sent: a
+     * case-folded {@see LANGUAGE_ALIASES} hit wins (so `pt-BR` in any casing
+     * becomes the legacy `pb`), otherwise a region subtag is stripped
+     * (`en-US` queries `en`). Plain codes pass through untouched. The filter
+     * the host asked for is thus honored in the provider's own vocabulary
+     * instead of silently matching nothing.
      *
      * @param list<string> $languages ISO 639 / BCP-47-style codes.
      *
@@ -3732,7 +3779,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
                 continue;
             }
 
-            $normalized = self::LANGUAGE_ALIASES[$language] ?? $language;
+            $normalized = self::LANGUAGE_ALIASES[strtolower($language)] ?? $language;
             if ($normalized === $language && preg_match('/^[a-zA-Z]{2,3}-/', $language) === 1) {
                 $normalized = substr($language, 0, (int) strpos($language, '-'));
             }

@@ -875,6 +875,42 @@ final class OpenSubtitlesProviderTest extends TestCase
     }
 
     /**
+     * Finding 044: the re-auth budget on the quota-consuming step-1 POST is
+     * exactly one — a second 401 must trigger neither a third login nor a
+     * third download; it falls through to the failure mapper. Rotating the
+     * mapper's detail text or re-arming the budget reddens this pin.
+     */
+    public function test_download_step_one_second_401_never_reauths(): void
+    {
+        $provider = $this->providerWithCredentials();
+
+        $history = [];
+        $this->installFakeTransport($provider, [
+            self::response(200, '{"token":"tok-a"}'),
+            self::response(401, '{"message":"session revoked"}'),
+            self::response(200, '{"token":"tok-b"}'),
+            self::response(401, '{"message":"still rejected"}'),
+        ], $history);
+
+        $provider->onEnable($this->stubContainer());
+
+        try {
+            $provider->downloadRaw(42);
+            $this->fail('Expected OpenSubtitlesException after the spent download re-auth budget.');
+        } catch (OpenSubtitlesException $e) {
+            $this->assertStringContainsString('download failed: still rejected', $e->getMessage());
+        }
+
+        $loginCalls = array_filter($history, static fn (array $h): bool => str_ends_with($h['url'], '/login'));
+        $this->assertCount(2, $loginCalls, 'a second 401 must not trigger a third login');
+        $downloadCalls = array_filter(
+            $history,
+            static fn (array $h): bool => str_ends_with($h['url'], '/download'),
+        );
+        $this->assertCount(2, $downloadCalls, 'the retry budget permits exactly one re-issue');
+    }
+
+    /**
      * A transient login failure (5xx / transport throw) must NOT stay set
      * for the whole enable cycle — the next call gets one retry.
      */
@@ -2666,6 +2702,41 @@ final class OpenSubtitlesProviderTest extends TestCase
     }
 
     /**
+     * Finding 032: download() never checked which provider minted the
+     * candidate, so a misrouted foreign candidate spent OpenSubtitles quota
+     * on a file only another provider named. The predicate refuses locally,
+     * before any dial, symmetric with the download-id gate above.
+     */
+    public function test_download_refuses_foreign_provider_candidate_without_dialing(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $history = [];
+        $this->installFakeTransport($provider, [], $history);
+
+        $provider->onEnable($this->stubContainer());
+
+        $candidate = new SubtitleCandidate(
+            provider: 'subdl',
+            language: 'en',
+            downloadId: '12345',
+            releaseName: 'Movie.2019',
+            format: 'srt',
+            matchedBy: SubtitleCandidate::MATCH_IMDB,
+        );
+
+        $thrown = null;
+        try {
+            $provider->download($candidate);
+        } catch (OpenSubtitlesException $e) {
+            $thrown = $e;
+        }
+
+        $this->assertNotNull($thrown, 'a candidate from another provider must be refused');
+        $this->assertStringContainsString("from provider 'subdl'", $thrown->getMessage());
+        $this->assertSame([], $history, 'the refusal must not consume quota or the wire');
+    }
+
+    /**
      * A bare `(int)` cast saturates an over-long digit run to PHP_INT_MAX and
      * truncates a digit-prefixed string to its prefix — both yield a positive
      * id that would sail past downloadRaw()'s sign check and spend quota on a
@@ -2860,6 +2931,51 @@ final class OpenSubtitlesProviderTest extends TestCase
             'empty string' => [''],
             'whitespace only' => ['   '],
         ];
+    }
+
+    /**
+     * Finding 036: the raw search entry skipped the canonical IMDb gate the
+     * contract entry enforces, so a garbage id round-tripped as a
+     * legitimate-looking empty search the caller would cache as truth. The
+     * gate is shared now, so the same malformed spellings must fail loud on
+     * the raw path too — before any dial.
+     */
+    #[DataProvider('malformedImdbIdProvider')]
+    public function test_search_by_imdb_id_raw_rejects_malformed_id_without_dialing(string $input): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $history = [];
+        $this->installFakeTransport($provider, [self::response(200, '{"data":[]}')], $history);
+
+        $provider->onEnable($this->stubContainer());
+
+        $thrown = null;
+        try {
+            $provider->searchByImdbIdRaw($input);
+        } catch (OpenSubtitlesException $e) {
+            $thrown = $e;
+        }
+
+        $this->assertNotNull($thrown, "malformed id '{$input}' must throw OpenSubtitlesException");
+        $this->assertStringContainsString('Invalid IMDb ID', $thrown->getMessage());
+        $this->assertSame([], $history, 'a malformed id must never reach the wire');
+    }
+
+    /**
+     * Finding 036 (positive leg): a prefix-less digit id on the raw path is
+     * canonicalized to the `tt` form before dialing, exactly like the
+     * contract entry.
+     */
+    public function test_search_by_imdb_id_raw_canonicalizes_id_before_dialing(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $history = [];
+        $this->installFakeTransport($provider, [self::response(200, '{"data":[]}')], $history);
+
+        $provider->onEnable($this->stubContainer());
+        $provider->searchByImdbIdRaw('133093');
+
+        $this->assertStringContainsString('imdb_id=tt0133093', $history[0]['url']);
     }
 
     /**
@@ -4535,6 +4651,44 @@ final class OpenSubtitlesProviderTest extends TestCase
             'unrelated message' => ['Invalid API key', false],
             'empty' => ['', false],
             'quota mixed case' => ['Download Quota Exceeded', true],
+            // Finding 034: per-file VIP permission error — shares allowed +
+            // download but names no exhaustion; must stay a generic failure.
+            'per-file permission is not quota' => ['Downloads are not allowed for this file', false],
+            'per-file permission capitalized is not quota' => ['DOWNLOADS ARE NOT ALLOWED FOR THIS FILE', false],
+        ];
+    }
+
+    /**
+     * Finding 047: normalizeImdbId's ctype_digit arm used a bare `(int)` cast,
+     * which saturates an over-long digit run to PHP_INT_MAX — fabricating the
+     * bogus id tt9223372036854775807 from garbage. Digit strings now share the
+     * range-checked intOrNull() parser: in-range spellings pad as before,
+     * absurd runs normalize to null (row dropped), never a fake id.
+     */
+    #[DataProvider('normalizeImdbIdProvider')]
+    public function test_normalize_imdb_id(mixed $raw, ?string $expected): void
+    {
+        $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'normalizeImdbId');
+        $method->setAccessible(true);
+
+        $this->assertSame($expected, $method->invoke(null, $raw));
+    }
+
+    /** @return array<string, array{0: mixed, 1: ?string}> */
+    public static function normalizeImdbIdProvider(): array
+    {
+        return [
+            'api int pads' => [133093, 'tt0133093'],
+            'digit string pads' => ['133093', 'tt0133093'],
+            'leading-zero digit string pads' => ['0133093', 'tt0133093'],
+            'int-max boundary digit string pads' => [(string) PHP_INT_MAX, 'tt' . PHP_INT_MAX],
+            'saturating digit string refused' => ['99999999999999999999', null],
+            'zero int refused' => [0, null],
+            'zero digit string refused' => ['0', null],
+            'negative int refused' => [-5, null],
+            'float refused' => [133093.0, null],
+            'prefixed string refused' => ['tt133093', null],
+            'null refused' => [null, null],
         ];
     }
 
@@ -4646,6 +4800,10 @@ final class OpenSubtitlesProviderTest extends TestCase
             'with whitespace' => [[' en ', ' fr '], 'en,fr'],
             'with empty strings filtered out' => [['en', '', 'fr'], 'en,fr'],
             'pt-BR maps to legacy pb' => [['pt-BR'], 'pb'],
+            // Finding 038: the alias match is case-folded — every host casing hits.
+            'lowercase pt-br hits the alias' => [['pt-br'], 'pb'],
+            'uppercase PT-BR hits the alias' => [['PT-BR'], 'pb'],
+            'mixed-case Pt-Br hits the alias' => [['Pt-Br'], 'pb'],
             'regional en variants collapse to en' => [['en-US', 'en-GB'], 'en'],
             'host pt-BR never reaches the wire raw' => [['pt-BR', 'pt'], 'pb,pt'],
             'dedup after aliasing' => [['pt-BR', 'pb'], 'pb'],
