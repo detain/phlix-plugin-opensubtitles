@@ -1139,7 +1139,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     private static function sessionTokenIsWellFormed(string $token): bool
     {
         return strlen($token) <= self::MAX_SESSION_TOKEN_LEN
-            && preg_match('/^[\x21-\x7E]+$/', $token) === 1;
+            && preg_match('/^[\x21-\x7E]+$/D', $token) === 1;
     }
 
     /**
