@@ -40,7 +40,7 @@
             "default": "en",
             "tier": "advanced",
             "label": "Subtitle language",
-            "description": "Preferred subtitle language as an ISO 639-1 code (e.g. en, es, fr). Region-tagged BCP-47 codes are accepted on the contract searches and normalized into the provider domain (pt-BR → pb, en-US → en); the low-level raw searches send this value verbatim. Optional; default en."
+            "description": "Default subtitle language for the low-level raw searches when the caller omits one; it is sent verbatim, so provider-domain codes are expected (e.g. en, pb). The shared contract searches filter by the host-passed per-request language list — which normalizes estate BCP-47 codes into the provider domain (pt-BR → pb, en-US → en) — and ignore this setting. Optional; default en."
         },
         "format": {
             "type": "string",
@@ -48,7 +48,7 @@
             "default": "srt",
             "tier": "advanced",
             "label": "Subtitle format",
-            "description": "Preferred subtitle format (srt, sub, ass, etc.). Optional; default srt."
+            "description": "Preferred subtitle format, restricted to srt, ass, or vtt; any other value falls back to srt. Sent to OpenSubtitles as sub_format on each download request, where the provider applies the requested conversion server-side. It does not filter search results. Optional; default srt."
         },
         "priority": {
             "type": "integer",

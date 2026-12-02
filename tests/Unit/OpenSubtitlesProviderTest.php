@@ -104,6 +104,39 @@ final class OpenSubtitlesProviderTest extends TestCase
     }
 
     /**
+     * Finding 010: the `format` setting is POSTed to the vendor as
+     * `sub_format` on every metered download, so free-form input must never
+     * reach the wire. Unknown values fall back to srt at BOTH configuration
+     * boundaries (constructor and configure()); case and surrounding
+     * whitespace are tolerated.
+     */
+    public function test_unknown_format_falls_back_to_default_at_both_boundaries(): void
+    {
+        $constructor = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY, format: 'txt');
+        $this->assertSame('srt', $constructor->getFormat(), 'constructor must parse the format too');
+
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $provider->configure(['api_key' => self::TEST_API_KEY, 'format' => "srt\r\nX"]);
+        $this->assertSame('srt', $provider->getFormat());
+
+        $provider->configure(['api_key' => self::TEST_API_KEY, 'format' => 'sub']);
+        $this->assertSame(
+            'srt',
+            $provider->getFormat(),
+            'vendor-adjacent extensions must not sneak past the whitelist',
+        );
+    }
+
+    public function test_format_setting_is_trimmed_and_case_folded(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY, format: ' VTT ');
+        $this->assertSame('vtt', $provider->getFormat());
+
+        $provider->configure(['api_key' => self::TEST_API_KEY, 'format' => 'ASS']);
+        $this->assertSame('ass', $provider->getFormat());
+    }
+
+    /**
      * The manifest declares api_key required, and every authenticated round
      * trip without one dies in a 401. A keyless enable must therefore fail
      * fast at the call boundary with a named cause instead of performing an
@@ -661,33 +694,42 @@ final class OpenSubtitlesProviderTest extends TestCase
     }
 
     /**
-     * OSB-1 (step-1 leg): a step-1 download body that cannot be JSON-encoded
-     * (invalid UTF-8 `sub_format`) must fail honestly BEFORE any dial — never
-     * POST an empty body to the quota-consuming endpoint, nor log in for a
-     * request that cannot be sent.
+     * OSB-1 leg, re-shaped by S-opensub-08 (finding 010): `sub_format` is now
+     * parsed into the whitelist at the configuration boundaries, so an
+     * invalid-UTF-8 format setting can no longer reach the step-1 body — it is
+     * coerced to the default BEFORE any dial, and the quota-consuming POST
+     * carries only a whitelisted format. (The JSON_THROW_ON_ERROR belt in
+     * downloadRaw() stays for future body fields.)
      */
-    public function test_download_step_one_unencodable_body_fails_before_any_dial(): void
+    public function test_hostile_format_setting_is_coerced_before_the_metered_dial(): void
     {
         $provider = new OpenSubtitlesProvider(
             apiKey: self::TEST_API_KEY,
-            username: 'u',
-            password: 'p',
             format: "srt\xB1",
         );
 
         $history = [];
-        $this->installFakeTransport($provider, [], $history);
+        $this->installFakeTransport($provider, [
+            self::response(200, (string) json_encode([
+                'link' => 'https://dl.opensubtitles.org/download/src/upload/7.srt',
+                'file_name' => 'movie.srt',
+                'remaining' => 19,
+            ])),
+            self::response(200, "1\n00:00:01,000 --> 00:00:02,000\nHello.\n"),
+        ], $history);
+
         $provider->onEnable($this->stubContainer());
+        $download = $provider->downloadRaw(7);
 
-        try {
-            $provider->downloadRaw(1);
-            $this->fail('Expected an unencodable step-1 body to fail locally.');
-        } catch (OpenSubtitlesException $e) {
-            $this->assertStringContainsString('could not be JSON-encoded', $e->getMessage());
-            $this->assertStringNotContainsString("\xB1", $e->getMessage());
-        }
+        $this->assertSame('srt', $download->format, 'the DTO reports the parsed (defaulted) format');
 
-        $this->assertSame([], $history, 'no login and no step-1 dial');
+        // Anonymously credentialed: step-1 POST first, then the link GET.
+        $this->assertStringEndsWith('/download', $history[0]['url']);
+        /** @var array<string, mixed> $body */
+        $body = json_decode((string) $history[0]['body'], true);
+        $this->assertSame(7, $body['file_id']);
+        $this->assertSame('srt', $body['sub_format'], 'the wire only ever sees a whitelisted format');
+        $this->assertStringNotContainsString("\xB1", (string) $history[0]['body']);
     }
 
     // ---------------------------------------------------------------------
@@ -3721,6 +3763,34 @@ final class OpenSubtitlesProviderTest extends TestCase
 
         $this->assertSame('evil.srt', $file->suggestedFilename);
         $this->assertStringNotContainsString('/', $file->suggestedFilename);
+    }
+
+    /**
+     * Finding 011: the candidate row's format is search-side metadata
+     * describing the ORIGINAL file's extension; the metered download yields
+     * the configured (whitelisted) `sub_format` instead. download() therefore
+     * reports the configuration, never the candidate metadata.
+     */
+    public function test_contract_download_reports_configured_format_not_candidate_metadata(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY, format: 'ass');
+        $history = [];
+        $this->installFakeTransport($provider, [
+            self::response(200, (string) json_encode([
+                'link' => 'https://dl.opensubtitles.org/download/src/upload/55.ass',
+                'file_name' => 'Movie.2019.en.srt',
+                'remaining' => 19,
+            ])),
+            self::response(200, "[1]\n00:00:01,000 --> 00:00:02,000\nHello.\n"),
+        ], $history);
+
+        $provider->onEnable($this->stubContainer());
+        $file = $provider->download(self::candidate('55', 'en', 'srt', 'Movie.2019'));
+
+        $this->assertSame('ass', $file->format, 'the fetch carries the requested sub_format');
+        /** @var array<string, mixed> $body */
+        $body = json_decode((string) $history[0]['body'], true);
+        $this->assertSame('ass', $body['sub_format']);
     }
 
     /**

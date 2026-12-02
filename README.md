@@ -63,8 +63,8 @@ Configure these in the Phlix admin **Plugins → Configure** dialog.
 | `api_key`    | **Yes**  | yes    | —       | API key for your OpenSubtitles.com consumer (API application). |
 | `username`   | No       | —      | —       | OpenSubtitles.com username. Raises download limits (VIP limits for VIP accounts). |
 | `password`   | No       | yes    | —       | OpenSubtitles.com password. Only used with the username. |
-| `language`   | No       | —      | `en`    | Default subtitle language (ISO 639-1, e.g. en, es, fr; region-tagged BCP-47 codes are accepted and normalized — `pt-BR` maps to the provider's legacy `pb`, other region subtags are stripped, e.g. `en-US` → `en`). |
-| `format`     | No       | —      | `srt`   | Preferred subtitle format (srt, sub, ass, etc.). |
+| `language`   | No       | —      | `en`    | Default language for the low-level `*Raw` searches when the caller omits one — sent verbatim, so provider-domain codes are expected (`en`, `pb`). The contract searches filter by the host-passed per-request language list (which normalizes estate BCP-47 codes: `pt-BR` maps to the provider's legacy `pb`, other region subtags are stripped, e.g. `en-US` → `en`) and ignore this setting. |
+| `format`     | No       | —      | `srt`   | Requested download format: `srt`, `ass`, or `vtt` (anything else falls back to `srt`). Sent to the API as `sub_format` on each metered download, where the provider applies any conversion server-side; it never filters searches. |
 | `priority`   | No       | —      | `10`    | Ranking weight for this subtitle source relative to others. Lower runs first (0 = highest priority); admins can override the effective order via the server subtitle-provider priority list. |
 
 ### Where to get your API key
@@ -95,12 +95,19 @@ The plugin implements the `Phlix\Shared\Plugin\LifecycleInterface`, `Phlix\Share
    (`en-US`, `pt-BR`) into the OpenSubtitles language domain; the low-level
    `*Raw` methods send the caller's language **verbatim**, so they expect
    provider-domain codes (`en`, `pb`) and will silently match nothing if handed
-   an unmapped estate code.
+   an unmapped estate code. The configured `language` setting is consulted
+   only as the `*Raw` fallback when the caller passes none — the contract
+   searches filter solely by the host-passed per-request language list and
+   ignore that setting. The configured `format` does **not** filter searches;
+   it is the requested download output format (see step 3).
 3. **Download — two steps** — `POST /download` with the file id consumes ONE
    quota unit and returns a temporary HTTPS link plus quota accounting; the
    plugin then fetches that link with a plain, **credential-free HTTPS GET**
    (the consumer key and session token never leave the API origin, and
-   non-HTTPS links are refused). Because step 1 meters the quota per call, a
+   non-HTTPS links are refused). The step-1 body carries the configured
+   `format` as `sub_format` — always one of `srt`, `ass`, or `vtt` (unknown
+   settings fall back to `srt`) — so the provider performs any conversion
+   server-side. Because step 1 meters the quota per call, a
    file's link is requested at most once per intentional download — never loop
    `download()` speculatively, and treat the quota exception below as "stop
    for this window".

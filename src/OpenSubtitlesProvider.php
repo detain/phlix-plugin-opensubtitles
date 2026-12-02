@@ -189,6 +189,19 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     private const DEFAULT_FORMAT = 'srt';
 
     /**
+     * Formats the configured `format` setting may resolve to.
+     *
+     * The value is POSTed to the vendor as `sub_format` on every metered
+     * download (step 1 of {@see downloadRaw()}), where the API applies the
+     * requested conversion server-side — so it must be a format the vendor
+     * understands, not arbitrary user text. Anything else the setting carries
+     * (case and surrounding whitespace are tolerated) is coerced to
+     * {@see DEFAULT_FORMAT} at the configuration boundaries; see
+     * {@see normalizeFormat()}.
+     */
+    private const ALLOWED_FORMATS = ['srt', 'ass', 'vtt'];
+
+    /**
      * HTTP request timeout in seconds.
      */
     private const HTTP_TIMEOUT_SEC = 30;
@@ -341,6 +354,9 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
 
     /**
      * Preferred subtitle format.
+     *
+     * @var non-empty-string Always a whitelisted format: every assignment runs
+     *      through {@see normalizeFormat()} at the configuration boundaries.
      */
     private string $format;
 
@@ -529,7 +545,9 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * @param string|null $username  OpenSubtitles username (optional).
      * @param string|null $password  OpenSubtitles password (optional).
      * @param string      $language  Default language code (ISO 639-1).
-     * @param string      $format    Preferred subtitle format.
+     * @param string      $format    Preferred subtitle format; only
+     *        {@see ALLOWED_FORMATS} survive parsing — anything else becomes
+     *        {@see DEFAULT_FORMAT} (see {@see normalizeFormat()}).
      * @param int         $priority  Ranking weight; lower runs first (0 = highest).
      * @param (\Closure(string, string, array<string,string>, ?string): array{status:int, body:string})|null $transport
      *        Test seam replacing the network call; null in production.
@@ -551,7 +569,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         $this->username = $username;
         $this->password = $password;
         $this->language = $language;
-        $this->format = $format;
+        $this->format = self::normalizeFormat($format);
         $this->priority = $priority;
         $this->transport = $transport;
         $this->logger = new NullLogger();
@@ -586,17 +604,41 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         }
 
         $format = $settings['format'] ?? null;
-        if (is_string($format) && $format !== '') {
-            $this->format = $format;
-        } else {
-            $this->format = self::DEFAULT_FORMAT;
-        }
+        $this->format = self::normalizeFormat(is_string($format) ? $format : '');
 
         $this->priority = self::coercePriority($settings['priority'] ?? null);
 
         // Credentials may have changed — drop the session and any remembered
         // quota/rate windows, and allow a fresh deferred login on next use.
         $this->resetTransientState();
+    }
+
+    /**
+     * Parse a free-form `format` setting into the provider's format domain.
+     *
+     * The setting reaches the vendor as `sub_format` on every metered download
+     * POST, so it is parsed at BOTH configuration boundaries (constructor and
+     * {@see configure()}) and can never carry arbitrary text into a request.
+     * Surrounding whitespace and casing are tolerated; any value outside
+     * {@see ALLOWED_FORMATS} — including the empty string — resolves to
+     * {@see DEFAULT_FORMAT}. The `format` property is therefore a constant-time
+     * invariant: always a whitelisted, non-empty format.
+     *
+     * @return non-empty-string One of {@see ALLOWED_FORMATS}.
+     */
+    private static function normalizeFormat(string $format): string
+    {
+        $candidate = strtolower(trim($format));
+
+        // Explicit membership walk (not in_array()) so the analysis proves the
+        // returned value is one of the literal whitelisted strings.
+        foreach (self::ALLOWED_FORMATS as $allowed) {
+            if ($candidate === $allowed) {
+                return $allowed;
+            }
+        }
+
+        return self::DEFAULT_FORMAT;
     }
 
     /**
@@ -1097,20 +1139,20 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * is expressed exactly once here.
      *
      * @param callable(string, int): list<array{
-     *     id: string, language: non-empty-string, format: string, downloads: int,
+     *     id: string, language: non-empty-string, format: non-empty-string, downloads: int,
      *     filename: string, imdb_id: ?string, file_id: int, rating: ?float,
      *     hearing_impaired: bool, fps: ?float,
      *     files: list<array{file_id: int, file_name: ?string, cd_number: int}>
      * }> $byHash     invoked with (hash, size) for a hashable file
      * @param callable(string): list<array{
-     *     id: string, language: non-empty-string, format: string, downloads: int,
+     *     id: string, language: non-empty-string, format: non-empty-string, downloads: int,
      *     filename: string, imdb_id: ?string, file_id: int, rating: ?float,
      *     hearing_impaired: bool, fps: ?float,
      *     files: list<array{file_id: int, file_name: ?string, cd_number: int}>
      * }> $byFilename invoked with the path's basename as the fallback leg
      *
      * @return array{0: list<array{
-     *     id: string, language: non-empty-string, format: string, downloads: int,
+     *     id: string, language: non-empty-string, format: non-empty-string, downloads: int,
      *     filename: string, imdb_id: ?string, file_id: int, rating: ?float,
      *     hearing_impaired: bool, fps: ?float,
      *     files: list<array{file_id: int, file_name: ?string, cd_number: int}>
@@ -1274,9 +1316,12 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             );
         }
 
-        // $candidate->language / ->format are contract non-empty-strings; the raw
-        // download reports its own resolved format, preferred when present.
-        $format = $raw->format !== '' ? $raw->format : $candidate->format;
+        // The raw download reports the whitelisted `sub_format` this plugin
+        // requested; the vendor applies any conversion server-side. The
+        // candidate's format is search-side metadata describing the ORIGINAL
+        // file's extension — it says nothing about what the metered fetch
+        // yields — so it is deliberately never consulted at download time.
+        $format = $raw->format;
         $language = $candidate->language;
         $releaseName = $candidate->releaseName !== '' ? $candidate->releaseName : null;
 
@@ -1319,13 +1364,23 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *                               {@see LANGUAGE_ALIASES}), so a caller passing
      *                               an estate code such as `pt-BR` here gets the
      *                               same silent-empty match the alias table
-     *                               exists to prevent.
-     * @param string $subtitleFormat Preferred format (srt, sub, ass, etc.).
+     *                               exists to prevent. Pass '' to fall back to
+     *                               the configured `language` setting: that
+     *                               setting is consulted ONLY as a default at
+     *                               these `*Raw` entries — the contract
+     *                               searches filter by the host-passed
+     *                               per-request language list and ignore it.
+     * @param string $subtitleFormat Preferred format — shapes the result rows'
+     *                               `format` metadata default only (when a file
+     *                               name carries no extension); it is never sent
+     *                               as a search filter. Pass '' to fall back to
+     *                               the configured `format` setting, which is
+     *                               always a whitelisted srt/ass/vtt value.
      *
      * @return list<array{
      *     id: string,
      *     language: non-empty-string,
-     *     format: string,
+     *     format: non-empty-string,
      *     downloads: int,
      *     filename: string,
      *     imdb_id: ?string,
@@ -1382,13 +1437,23 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *                               {@see LANGUAGE_ALIASES}), so a caller passing
      *                               an estate code such as `pt-BR` here gets the
      *                               same silent-empty match the alias table
-     *                               exists to prevent.
-     * @param string $subtitleFormat Preferred format (srt, sub, ass, etc.).
+     *                               exists to prevent. Pass '' to fall back to
+     *                               the configured `language` setting: that
+     *                               setting is consulted ONLY as a default at
+     *                               these `*Raw` entries — the contract
+     *                               searches filter by the host-passed
+     *                               per-request language list and ignore it.
+     * @param string $subtitleFormat Preferred format — shapes the result rows'
+     *                               `format` metadata default only (when a file
+     *                               name carries no extension); it is never sent
+     *                               as a search filter. Pass '' to fall back to
+     *                               the configured `format` setting, which is
+     *                               always a whitelisted srt/ass/vtt value.
      *
      * @return list<array{
      *     id: string,
      *     language: non-empty-string,
-     *     format: string,
+     *     format: non-empty-string,
      *     downloads: int,
      *     filename: string,
      *     imdb_id: ?string,
@@ -1434,13 +1499,23 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *                               {@see LANGUAGE_ALIASES}), so a caller passing
      *                               an estate code such as `pt-BR` here gets the
      *                               same silent-empty match the alias table
-     *                               exists to prevent.
-     * @param string $subtitleFormat Preferred format (srt, sub, ass, etc.).
+     *                               exists to prevent. Pass '' to fall back to
+     *                               the configured `language` setting: that
+     *                               setting is consulted ONLY as a default at
+     *                               these `*Raw` entries — the contract
+     *                               searches filter by the host-passed
+     *                               per-request language list and ignore it.
+     * @param string $subtitleFormat Preferred format — shapes the result rows'
+     *                               `format` metadata default only (when a file
+     *                               name carries no extension); it is never sent
+     *                               as a search filter. Pass '' to fall back to
+     *                               the configured `format` setting, which is
+     *                               always a whitelisted srt/ass/vtt value.
      *
      * @return list<array{
      *     id: string,
      *     language: non-empty-string,
-     *     format: string,
+     *     format: non-empty-string,
      *     downloads: int,
      *     filename: string,
      *     imdb_id: ?string,
@@ -1524,13 +1599,23 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *                               {@see LANGUAGE_ALIASES}), so a caller passing
      *                               an estate code such as `pt-BR` here gets the
      *                               same silent-empty match the alias table
-     *                               exists to prevent.
-     * @param string $subtitleFormat Preferred format (srt, sub, ass, etc.).
+     *                               exists to prevent. Pass '' to fall back to
+     *                               the configured `language` setting: that
+     *                               setting is consulted ONLY as a default at
+     *                               these `*Raw` entries — the contract
+     *                               searches filter by the host-passed
+     *                               per-request language list and ignore it.
+     * @param string $subtitleFormat Preferred format — shapes the result rows'
+     *                               `format` metadata default only (when a file
+     *                               name carries no extension); it is never sent
+     *                               as a search filter. Pass '' to fall back to
+     *                               the configured `format` setting, which is
+     *                               always a whitelisted srt/ass/vtt value.
      *
      * @return list<array{
      *     id: string,
      *     language: non-empty-string,
-     *     format: string,
+     *     format: non-empty-string,
      *     downloads: int,
      *     filename: string,
      *     imdb_id: ?string,
@@ -1573,7 +1658,8 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * filter the JSON:API results.
      *
      * @param array<string, string> $queryParams     Query parameters.
-     * @param string                $subtitleFormat  Preferred format.
+     * @param non-empty-string        $subtitleFormat  Preferred format
+     *        (metadata default in filterSubtitles(), never a wire filter).
      * @param string                $context         Human label for error logs.
      * @param bool                  $allowAuthRetry  Internal: whether an HTTP
      *        401 may consume the single forced re-auth + retry budget (false
@@ -1582,7 +1668,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * @return list<array{
      *     id: string,
      *     language: non-empty-string,
-     *     format: string,
+     *     format: non-empty-string,
      *     downloads: int,
      *     filename: string,
      *     imdb_id: ?string,
@@ -1726,10 +1812,10 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         // the API already declared dead only deepens the hole.
         $this->guardDownloadNotDeferred();
 
-        $body = ['file_id' => $fileId];
-        if ($this->format !== '') {
-            $body['sub_format'] = $this->format;
-        }
+        // The format property is a parse-boundary invariant (whitelisted,
+        // non-empty — see normalizeFormat()), so sub_format is always sent;
+        // the vendor performs the requested conversion server-side.
+        $body = ['file_id' => $fileId, 'sub_format' => $this->format];
 
         // Encode BEFORE any dial (login included): a body that cannot be sent
         // must never become a `(string) false` empty POST to the
@@ -1743,8 +1829,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             );
 
             throw new OpenSubtitlesException(
-                'OpenSubtitles download failed: request body could not be JSON-encoded (' . $e->getMessage()
-                    . '); the configured subtitle format must be valid UTF-8',
+                'OpenSubtitles download failed: request body could not be JSON-encoded (' . $e->getMessage() . ')',
                 0,
                 $e,
             );
@@ -3063,13 +3148,13 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * dropped (there would be no `file_id` to pass to {@see download()}).
      *
      * @param array<array<string, mixed>> $subtitles       Raw subtitles from API.
-     * @param string                      $preferredFormat Fallback format when the
+     * @param non-empty-string            $preferredFormat Fallback format when the
      *        file name has no extension to derive one from.
      *
      * @return list<array{
      *     id: string,
      *     language: non-empty-string,
-     *     format: string,
+     *     format: non-empty-string,
      *     downloads: int,
      *     filename: string,
      *     imdb_id: ?string,
@@ -3186,7 +3271,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *
      * @param string|null $filename Subtitle file name (e.g. "Movie.srt"), or null.
      *
-     * @return string|null Lowercase extension without the leading dot, or null.
+     * @return non-empty-string|null Lowercase extension without the leading dot, or null.
      *
      * @since 0.3.0
      */
@@ -3196,9 +3281,9 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             return null;
         }
 
-        $extension = pathinfo($filename, PATHINFO_EXTENSION);
+        $extension = strtolower(pathinfo($filename, PATHINFO_EXTENSION));
 
-        return $extension !== '' ? strtolower($extension) : null;
+        return $extension === '' ? null : $extension;
     }
 
     /**
@@ -3432,7 +3517,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * value objects, stamping how each was matched.
      *
      * @param list<array{
-     *     id: string, language: non-empty-string, format: string, downloads: int,
+     *     id: string, language: non-empty-string, format: non-empty-string, downloads: int,
      *     filename: string, imdb_id: ?string, file_id: int, rating: ?float,
      *     hearing_impaired: bool, fps: ?float,
      *     files: list<array{file_id: int, file_name: ?string, cd_number: int}>
@@ -3455,8 +3540,10 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
 
             $downloadId = (string) $row['file_id'];
 
-            $format = $row['format'] !== '' ? $row['format'] : self::DEFAULT_FORMAT;
-
+            // No format fallback here: the parse boundary in
+            // {@see filterSubtitles()} is the single source of that law —
+            // every row already carries the file-name extension or the
+            // caller's preferred format, both non-empty by construction.
             // No language fallback here: the parse boundary in
             // {@see filterSubtitles()} is the single source of that law — rows
             // without a usable (trimmed, non-empty) language were already
@@ -3466,7 +3553,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
                 language: $row['language'],
                 downloadId: $downloadId,
                 releaseName: $row['filename'],
-                format: $format,
+                format: $row['format'],
                 matchedBy: $matchedBy,
                 rating: $row['rating'],
                 downloadCount: $row['downloads'],
@@ -3752,7 +3839,9 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     /**
      * Get the configured format.
      *
-     * @return string Format string.
+     * @return non-empty-string The whitelisted format (srt, ass, or vtt) — the
+     *         setting is parsed at the configuration boundaries, so hostile or
+     *         unknown values can never be observed here.
      *
      * @since 0.1.0
      */

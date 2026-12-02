@@ -20,22 +20,24 @@ namespace Phlix\PluginOpenSubtitles;
 final class SubtitleDownload
 {
     /**
-     * @param string      $content            Raw subtitle file content (fetched from the
+     * @param string           $content            Raw subtitle file content (fetched from the
      *        temporary `link` returned by the OpenSubtitles `/download` endpoint). Raw
      *        provider bytes: this DTO makes no encoding claim — the UTF-8 validation
      *        behind {@see \Phlix\Shared\Subtitle\SubtitleFile::$encoding} happens in
      *        {@see OpenSubtitlesProvider::download()}.
-     * @param string      $format             Subtitle format (srt, sub, ass, etc.).
-     * @param string      $fileName           Original filename from the provider.
-     * @param int|null    $requestsUsed       Download requests counted so far in the current
+     * @param non-empty-string $format             Subtitle format this download was requested
+     *        in — one of the provider's whitelisted values (srt, ass, vtt); the vendor
+     *        applies any conversion server-side via `sub_format`.
+     * @param string           $fileName           Original filename from the provider.
+     * @param int|null         $requestsUsed       Download requests counted so far in the current
      *        quota window (API field `requests`), or null if the provider didn't report it.
-     * @param int|null    $downloadsRemaining Downloads remaining in the current quota window
+     * @param int|null         $downloadsRemaining Downloads remaining in the current quota window
      *        (API field `remaining`), or null if the provider didn't report it.
-     * @param string|null $quotaMessage       Human-readable quota renewal message (API field
+     * @param string|null      $quotaMessage       Human-readable quota renewal message (API field
      *        `message`), or null if the provider didn't report it.
-     * @param string|null $resetTime          Human-readable quota reset time (API field
+     * @param string|null      $resetTime          Human-readable quota reset time (API field
      *        `reset_time`), or null if the provider didn't report it.
-     * @param string|null $resetTimeUtc       ISO-8601 UTC quota reset timestamp (API field
+     * @param string|null      $resetTimeUtc       ISO-8601 UTC quota reset timestamp (API field
      *        `reset_time_utc`), or null if the provider didn't report it.
      *
      * @since 0.3.0 Added the quota-accounting parameters ($requestsUsed onward). All are
