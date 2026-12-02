@@ -2011,13 +2011,15 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             if ($linkResponse['status'] === 401 && $this->attemptReauthAfter401()) {
                 // Decision (finding 044): this retry leg deliberately does NOT
                 // re-run guardDownloadNotDeferred(). The guard ran moments
-                // before the first POST, and the only dial since was the
-                // re-auth login itself — whose 429 arm throws out of
-                // attemptReauthAfter401() (mapped to this call's failure by
-                // the catch below) so this leg never dials into a freshly
-                // declared window; a 401 itself carries no quota or rate
-                // window to arm. The pinned one-shot budget above bounds the
-                // extra request to exactly this shape.
+                // before the first POST. A 429 during the re-auth login never
+                // throws — login() is non-throwing by its documented contract
+                // — but rememberRateWindow() inside login latches the freshly
+                // declared window, and the failed re-auth leaves sessionToken
+                // null, so attemptReauthAfter401() returns false and the
+                // re-issue is skipped: the guard-free leg therefore still
+                // never dials into a freshly declared window; a 401 itself
+                // carries no quota or rate window to arm. The pinned one-shot
+                // budget above bounds the extra request to exactly this shape.
                 $linkResponse = $this->httpRequest(
                     'POST',
                     self::API_BASE . 'download',
