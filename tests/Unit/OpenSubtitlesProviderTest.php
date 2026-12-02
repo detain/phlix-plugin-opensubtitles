@@ -5988,4 +5988,178 @@ final class OpenSubtitlesProviderTest extends TestCase
         $this->assertStringNotContainsString('subscriber-password', var_export($visible, true));
         $this->assertStringNotContainsString(self::TEST_API_KEY, var_export($visible, true));
     }
+
+    // ---------------------------------------------------------------------
+    // S-opensub-12 (finding phlix-opensubtitles-005): cooperative-host
+    // detection. A wait loop that starves its whole deadline renders ONE
+    // loud error_log fault report per process, naming the yield verdict;
+    // the hooked-vs-plain arms are pinned through the seam (the provider is
+    // final), and the healthy test host must never see a false positive.
+    // ---------------------------------------------------------------------
+
+    /**
+     * Run $withLogging with error_log() redirected to a temp file and
+     * return everything that was written during the call.
+     */
+    private function captureErrorLog(callable $withLogging): string
+    {
+        $path = tempnam(sys_get_temp_dir(), 'phlix_os_errlog_');
+        $this->assertIsString($path);
+
+        $previous = ini_get('error_log');
+        ini_set('error_log', $path);
+
+        try {
+            $withLogging();
+        } finally {
+            ini_set('error_log', is_string($previous) ? $previous : '');
+        }
+
+        $log = file_get_contents($path);
+        unlink($path);
+
+        return is_string($log) ? $log : '';
+    }
+
+    /**
+     * Put the process latch and the yield seam back to their pristine
+     * state; detection tests run both in start and end form because the
+     * statics are shared for the whole phpunit process.
+     */
+    private function resetCooperativeHostStatics(): void
+    {
+        $latch = new \ReflectionProperty(OpenSubtitlesProvider::class, 'coopFaultReported');
+        $latch->setAccessible(true);
+        $latch->setValue(null, false);
+
+        $seam = new \ReflectionProperty(OpenSubtitlesProvider::class, 'cooperativeYieldProbe');
+        $seam->setAccessible(true);
+        $seam->setValue(null, null);
+    }
+
+    /**
+     * The seam is consulted before any runtime fact, and on this plain
+     * phpunit CLI the real verdict must be false (no coroutine lives
+     * outside a running scheduler, even when ext-swoole is loaded).
+     */
+    public function test_cooperative_yield_probe_seam_overrides_runtime_verdict(): void
+    {
+        $this->resetCooperativeHostStatics();
+
+        $verdict = new \ReflectionMethod(OpenSubtitlesProvider::class, 'cooperativeWaitCanYield');
+        $verdict->setAccessible(true);
+
+        try {
+            $this->assertFalse(
+                $verdict->invoke(null),
+                'phpunit CLI runs no coroutine, so the plain-host verdict must be false',
+            );
+
+            $seam = new \ReflectionProperty(OpenSubtitlesProvider::class, 'cooperativeYieldProbe');
+            $seam->setAccessible(true);
+            $seam->setValue(null, static fn (): bool => true);
+            $this->assertTrue($verdict->invoke(null), 'the seam must override the runtime verdict');
+
+            $seam->setValue(null, static fn (): bool => false);
+            $this->assertFalse($verdict->invoke(null), 'the seam must override the runtime verdict');
+        } finally {
+            $this->resetCooperativeHostStatics();
+        }
+    }
+
+    /**
+     * Fault arm, plain host: the full-deadline signature renders exactly
+     * one loud line per process — the latch swallows repeats, and the
+     * verdict is consulted once per rendered report, not per stalled call.
+     */
+    public function test_cooperative_host_fault_report_fires_once_with_plain_verdict(): void
+    {
+        $this->resetCooperativeHostStatics();
+
+        $probeCalls = 0;
+        $seam = new \ReflectionProperty(OpenSubtitlesProvider::class, 'cooperativeYieldProbe');
+        $seam->setAccessible(true);
+        $seam->setValue(null, function () use (&$probeCalls): bool {
+            $probeCalls++;
+
+            return false;
+        });
+
+        $report = new \ReflectionMethod(OpenSubtitlesProvider::class, 'reportUnyieldedCooperativeWait');
+        $report->setAccessible(true);
+
+        try {
+            $log = $this->captureErrorLog(static function () use ($report): void {
+                $report->invoke(null, 31_000, 31.2);
+                $report->invoke(null, 31_000, 31.2);
+            });
+        } finally {
+            $this->resetCooperativeHostStatics();
+        }
+
+        $this->assertSame(1, substr_count($log, 'cooperative wait ran its FULL deadline'));
+        $this->assertStringContainsString('31000 naps (31000 nominal bound), 31.2 s measured', $log);
+        $this->assertStringContainsString('usleep() did not yield', $log);
+        $this->assertStringContainsString('verdict: no yield capability', $log);
+        $this->assertStringContainsString('finding phlix-opensubtitles-005', $log);
+        $this->assertSame(1, $probeCalls, 'one rendered report consults the verdict exactly once');
+    }
+
+    /**
+     * Fault arm, capable host that still starved: the report names the
+     * contradiction honestly instead of blaming a missing hook.
+     */
+    public function test_cooperative_host_fault_report_names_capable_host_starvation(): void
+    {
+        $this->resetCooperativeHostStatics();
+
+        $seam = new \ReflectionProperty(OpenSubtitlesProvider::class, 'cooperativeYieldProbe');
+        $seam->setAccessible(true);
+        $seam->setValue(null, static fn (): bool => true);
+
+        $report = new \ReflectionMethod(OpenSubtitlesProvider::class, 'reportUnyieldedCooperativeWait');
+        $report->setAccessible(true);
+
+        try {
+            $log = $this->captureErrorLog(static function () use ($report): void {
+                $report->invoke(null, 12_345, 24.7);
+            });
+        } finally {
+            $this->resetCooperativeHostStatics();
+        }
+
+        $this->assertStringContainsString('12345 naps (31000 nominal bound), 24.7 s measured', $log);
+        $this->assertStringContainsString(
+            'verdict: yield-capability present but the loop still starved',
+            $log,
+        );
+    }
+
+    /**
+     * Healthy-host posture: every wait on the transport-seam path is
+     * bypassed (the seam answers synchronously), so the suite — and by
+     * extension any host whose vendor timeout settles the wait before the
+     * local deadline — never renders the fault.
+     */
+    public function test_transport_seam_path_never_renders_cooperative_fault(): void
+    {
+        $this->resetCooperativeHostStatics();
+
+        $provider = $this->providerWithCredentials();
+        $provider->onEnable($this->stubContainer());
+
+        $history = [];
+        $this->installFakeTransport($provider, [
+            self::response(200, (string) json_encode(['token' => 'session-token-123'])),
+            self::response(200, (string) json_encode(['data' => []])),
+        ], $history);
+
+        $log = $this->captureErrorLog(static function () use ($provider): void {
+            $provider->searchByImdbIdRaw('tt1234567');
+        });
+
+        $this->assertCount(2, $history, 'login + search must ride the seam');
+        $this->assertStringNotContainsString('cooperative wait ran its FULL deadline', $log);
+        $this->assertStringNotContainsString('usleep() did not yield', $log);
+    }
 }

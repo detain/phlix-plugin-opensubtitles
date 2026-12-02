@@ -66,6 +66,20 @@ use Workerman\Http\Response;
  * closure `$transport` seam lets tests exercise the request/response shaping
  * without an event loop or the network.
  *
+ * The pattern presumes a COOPERATIVE HOST: the plugin ships to a Phlix server
+ * booted with ext-swoole with the sleep hooks (`SWOOLE_HOOK_SLEEP`) and
+ * provider calls dispatched inside a coroutine — otherwise the naps never
+ * yield, the vendor callbacks cannot be delivered, and every call degrades
+ * into the full ~31 s worker stall this deadline bounds. The degradation is
+ * now DECLARED and DETECTED instead of being undeclared luck (finding 005):
+ * README "Host runtime requirement" carries the host-capability note, and
+ * each real wait tallies its naps on the monotonic clock — a wait that runs
+ * its whole bound settled-nowhere renders the non-yielding fault once per
+ * process via {@see self::reportUnyieldedCooperativeWait()}, with the
+ * capability verdict from {@see self::cooperativeWaitCanYield()} naming the
+ * cause. `composer.json` deliberately carries no `ext-swoole` platform
+ * require: the host owns the runtime choice.
+ *
  * ## Download quota
  *
  * OpenSubtitles enforces a per-account daily download quota, so fetches are
@@ -279,6 +293,15 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * resident worker.
      */
     private const WAIT_NAP_USEC = 1_000;
+
+    /**
+     * The event-loop class name a Workerman worker takes on exactly when it
+     * is driven by a Swoole scheduler — the same string fact the estate
+     * sibling phlix-plugin-anilist gates on, read through
+     * {@see get_class_vars()} so the class symbol never has to exist
+     * ({@see self::cooperativeWaitCanYield()}).
+     */
+    private const WORKERMAN_SWOOLE_EVENT_CLASS = 'Workerman\\Events\\Swoole';
 
     /**
      * Byte budget for an API-supplied `message` interpolated into a log line
@@ -787,20 +810,39 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * clock ({@see monotonicNs()}) and naps {@see WAIT_NAP_USEC} per yield, so
      * scheduler latency stretches the naps, never the total wait.
      *
+     * Its non-cooperative twin is the same stall this finding is about: on a
+     * plain runtime nothing can clear the in-flight flag while we nap, so the
+     * wait runs to its (bounded) deadline and the once-per-process
+     * {@see self::reportUnyieldedCooperativeWait()} renders the fault — the
+     * caller still proceeds without a session token, which is the documented
+     * optional-login contract, now visibly degraded.
+     *
      * @return void
      */
     private function awaitLoginInFlight(): void
     {
-        $deadlineNs = self::monotonicNs()
+        $startedNs = self::monotonicNs();
+        $deadlineNs = $startedNs
             + (self::HTTP_TIMEOUT_SEC + 1) * self::NANOSECONDS_PER_SECOND;
+
+        // Measured, not assumed (finding 005): count the naps this wait
+        // actually takes. A plain runtime gets exactly MAX_YIELD_NAPS and
+        // observes zero progress; that is the stall made visible in the
+        // fault line below.
+        $naps = 0;
 
         while ($this->loginInFlight && self::monotonicNs() < $deadlineNs) {
             usleep(self::WAIT_NAP_USEC);
+            $naps++;
         }
 
         if ($this->loginInFlight) {
             $this->logger->warning(
                 'OpenSubtitles login did not settle within the bounded wait; proceeding without a session token',
+            );
+            self::reportUnyieldedCooperativeWait(
+                $naps,
+                (self::monotonicNs() - $startedNs) / self::NANOSECONDS_PER_SECOND,
             );
         }
     }
@@ -2061,8 +2103,20 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             // stretches the naps, never the total bound (finding 022).
             $deadlineNs = self::monotonicNs()
                 + (self::HTTP_TIMEOUT_SEC + 1) * self::NANOSECONDS_PER_SECOND;
+            // Measured, not assumed (finding 005): the loop owns its own
+            // nap tally and its own start stamp, so the fault report states
+            // what THIS wait did — never inferred from a shared counter.
+            $waitStartedNs = self::monotonicNs();
+            $naps = 0;
             while (!$state['done'] && self::monotonicNs() < $deadlineNs) {
                 usleep(self::WAIT_NAP_USEC);
+                $naps++;
+            }
+            if (!$state['done']) {
+                self::reportUnyieldedCooperativeWait(
+                    $naps,
+                    (self::monotonicNs() - $waitStartedNs) / self::NANOSECONDS_PER_SECOND,
+                );
             }
         } finally {
             // Present: marked above and only ever released by its own marker.
@@ -2372,6 +2426,146 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         return is_int($nanoseconds)
             ? $nanoseconds
             : (int) (microtime(true) * self::NANOSECONDS_PER_SECOND);
+    }
+
+    /**
+     * Nominal yield count of one full cooperative wait bound:
+     * (HTTP_TIMEOUT_SEC + 1) seconds / {@see WAIT_NAP_USEC} microseconds.
+     * A wait that ran its whole deadline tallies exactly this many naps
+     * when nothing ever yielded the worker to the event loop
+     * ({@see self::reportUnyieldedCooperativeWait()}).
+     */
+    private const MAX_YIELD_NAPS = 31_000;
+
+    /**
+     * Process latch for the one-shot non-yielding fault report
+     * ({@see reportUnyieldedCooperativeWait()}); set before the write, so a
+     * plain host's log carries one loud line, not one per stalled call.
+     *
+     * Tests reset it through reflection to observe the un-latched arm.
+     */
+    private static bool $coopFaultReported = false;
+
+    /**
+     * Test seam overriding the yield verdict of
+     * {@see self::cooperativeWaitCanYield()}; null runs the real check. The
+     * provider is final, so the hooked-vs-plain detection arms are pinned by
+     * injecting the verdict through this seam, not by subclassing: tests
+     * install a boolean-returning closure here via reflection. Deliberately
+     * left untyped — the only writer is reflection, invisible to static
+     * analysis — and consumed through an instanceof narrowing below.
+     */
+    private static mixed $cooperativeYieldProbe = null;
+
+    /**
+     * Loud once-per-process fault report when a cooperative wait completed
+     * its entire deadline without the awaited state ever settling
+     * (finding 005): the smoking-gun signature of a host whose
+     * {@see WAIT_NAP_USEC} naps do not yield to the event loop — no Swoole
+     * coroutine context, or the extension/sleep hook absent — so the
+     * vendored http-client callbacks could never be delivered while we
+     * blocked.
+     *
+     * The wall-time evidence is measured, not inferred: the wait loops
+     * tally their own naps ({@see MAX_YIELD_NAPS} nominal for a full bound)
+     * and report the REAL span each loop read off the monotonic clock
+     * ({@see monotonicNs()}) at its own start and end.
+     *
+     * This method never throws and never changes control flow: it renders
+     * the stall visible exactly where it happened, once. The capability
+     * verdict ({@see cooperativeWaitCanYield()}) is the same evidence the
+     * README "Host runtime requirement" section declares; the estate
+     * sibling phlix-plugin-anilist fails its waits fast on that verdict,
+     * while this plugin's ratified posture is to keep the vendor-timeout
+     * delivery contract intact and fail LOUD — on a healthy host the
+     * report is unreachable, because a hooked runtime's own request timeout
+     * fires the error callback before the local deadline and the wait ends
+     * settled.
+     *
+     * @param int   $naps           Naps this wait loop actually took
+     * @param float $elapsedSeconds Real seconds this wait loop measured
+     *
+     * @return void
+     */
+    private static function reportUnyieldedCooperativeWait(int $naps, float $elapsedSeconds): void
+    {
+        if (self::$coopFaultReported === true) {
+            return;
+        }
+        self::$coopFaultReported = true;
+
+        error_log(sprintf(
+            'opensubtitles: cooperative wait ran its FULL deadline — %s naps (%s nominal bound), '
+            . '%.1f s measured — and the awaited response never settled — usleep() did not yield to the '
+            . 'event loop on this host, so the workerman/http-client callbacks cannot be delivered. '
+            . 'This is the non-hooked runtime the README declares unsupported: run the plugin only on a '
+            . 'Phlix server booted with ext-swoole, the sleep hook enabled, and provider calls '
+            . 'dispatched inside a coroutine (verdict: %s; finding phlix-opensubtitles-005).',
+            (string) $naps,
+            (string) self::MAX_YIELD_NAPS,
+            $elapsedSeconds,
+            self::cooperativeWaitCanYield()
+                ? 'yield-capability present but the loop still starved'
+                : 'no yield capability',
+        ));
+    }
+
+    /**
+     * Whether the current runtime can yield a {@see WAIT_NAP_USEC} nap to the
+     * event loop at all: a coroutine is running on an active Swoole-family
+     * scheduler.
+     *
+     * Every check is against a loaded-runtime fact — never a bare class
+     * symbol — because ext-swoole is deliberately not a composer
+     * requirement (the host owns the runtime choice; a platform require
+     * would move the security-audit corpus floor):
+     *
+     * - the phpunit CLI and any plain-fpm runtime: no coroutine id
+     *   (null/false from the namespaced function), so false;
+     * - a Workerman host running the Swoole event driver
+     *   ({@see self::WORKERMAN_SWOOLE_EVENT_CLASS}, the same class-name
+     *   inspection the sibling phlix-plugin-anilist gates on): true when a
+     *   coroutine id is live, whatever the extension reports;
+     * - a live coroutine id outside a Workerman driver still proves an
+     *   active Swoole-family scheduler; with no coroutine id at all,
+     *   nothing can yield our naps and the verdict is false.
+     *
+     * The verdict cannot be derived from a single nap's wall time — a
+     * hooked and an unhooked 1 ms nap each take about 1 ms — which is why
+     * the fault report fires on the observable signature (a whole
+     * starved deadline) and this method only names the cause in it.
+     */
+    private static function cooperativeWaitCanYield(): bool
+    {
+        $probe = self::$cooperativeYieldProbe;
+        if ($probe instanceof \Closure) {
+            return $probe() === true;
+        }
+
+        $coroutineId = null;
+        if (class_exists('Swoole\\Coroutine')) {
+            $uid = \call_user_func('Swoole\\Coroutine::getUid');
+            $coroutineId = is_int($uid) ? $uid : null;
+        }
+        $inCoroutine = $coroutineId !== null && $coroutineId > 0;
+
+        if (class_exists('Workerman\\Worker')) {
+            /** @var array<string, mixed> $workerVars */
+            $workerVars = (array) get_class_vars('Workerman\\Worker');
+            $eventLoopClass = $workerVars['eventLoopClass'] ?? null;
+            if (is_string($eventLoopClass) && $eventLoopClass === self::WORKERMAN_SWOOLE_EVENT_CLASS) {
+                return $inCoroutine;
+            }
+        }
+
+        if ($inCoroutine) {
+            return true;
+        }
+
+        // No live coroutine id and no Workerman/Swoole event-driver fact:
+        // on this runtime the naps below cannot be handed to any event
+        // loop, so a wait that starves is a stall, not scheduler jitter.
+        return false;
     }
 
     /**

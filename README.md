@@ -27,6 +27,33 @@ The plugin is unsigned by design. Install via the Phlix admin UI:
 
 4. Configure your OpenSubtitles API key in the plugin settings.
 
+## Host runtime requirement
+
+Subtitle lookups run inside the Phlix server's async request path. The
+provider waits on its HTTP round-trips with short cooperative naps
+(`usleep` at 1 ms intervals) that rely on the server's runtime yielding
+them to the event loop — that is, on **PHP with ext-swoole, the sleep hook
+enabled (`SWOOLE_HOOK_SLEEP`), and provider calls dispatched inside a
+coroutine**, which is how the Phlix server boots its plugin workers (see
+the server's curated Swoole hook set).
+
+On a host without that runtime the naps never yield, the vendored
+`workerman/http-client` callbacks can never be delivered, and **every
+provider call stalls its full ~31-second deadline and then times out** —
+the plugin cannot degrade gracefully on a non-hooked runtime. The plugin
+detects the stall instead of hiding it: when a wait loop runs its entire
+deadline without the awaited response settling, it writes one loud
+`error_log` fault report per process naming the finding
+(`phlix-opensubtitles-005`) and the runtime verdict. A healthy host never
+sees the line: there the client's own request timeout fires the error
+callback well before the local deadline, so every wait ends settled.
+
+`composer.json` deliberately does **not** declare `ext-swoole`: the host
+owns the runtime choice, and a platform requirement would move the
+estate's security-audit corpus floor. The requirement is declared here and
+enforced by the detection/report above; installing this plugin on a
+non-hooked PHP runtime is unsupported by design.
+
 ## Configuration
 
 Configure these in the Phlix admin **Plugins → Configure** dialog.
