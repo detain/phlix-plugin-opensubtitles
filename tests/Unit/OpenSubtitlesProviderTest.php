@@ -440,6 +440,348 @@ final class OpenSubtitlesProviderTest extends TestCase
     }
 
     /**
+     * S-opensub-02 (finding 045): the arms tokenDeadlineFrom never had a
+     * fixture for — zero, sub-margin, negative (int AND numeric string),
+     * null, non-numeric, bool, float, array, and absurd digit strings —
+     * each pinned to "drops to a null deadline or clamps to refresh-now",
+     * never a crash. The two-sided half keeps healthy lifetimes (int and
+     * numeric string) returning a future deadline; complements the
+     * PHP_INT_MAX overflow arm pinned above (S-opensub-05).
+     */
+    public function test_token_deadline_helper_fixtures_zero_negative_and_past_lifetimes(): void
+    {
+        $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'tokenDeadlineFrom');
+        $method->setAccessible(true);
+
+        // Values with no usable lifetime: the helper must answer null
+        // (no local deadline), never throw, never saturate to a bogus
+        // future deadline.
+        $rejected = [
+            ['label' => 'negative int', 'in' => -5],
+            ['label' => 'negative numeric string', 'in' => '-5'],
+            ['label' => 'null', 'in' => null],
+            ['label' => 'non-numeric string', 'in' => 'abc'],
+            ['label' => 'true', 'in' => true],
+            ['label' => 'false', 'in' => false],
+            ['label' => 'float', 'in' => 3.5],
+            ['label' => 'array', 'in' => ['expires' => '3600']],
+            ['label' => 'digit string past int', 'in' => '99999999999999999999'],
+        ];
+
+        foreach ($rejected as $arm) {
+            $this->assertNull(
+                $method->invoke(null, $arm['in']),
+                $arm['label'] . ' must drop to a null deadline, never a crash',
+            );
+        }
+
+        // Lifetimes that DO carry a deadline. A zero (or sub-margin, the
+        // safety window eats it) lifetime clamps to "base now": already
+        // expired, so the very next call refreshes (the login-level twin
+        // of this arm is test_expired_session_token_is_refreshed_on_next_call).
+        $deadlines = [
+            ['label' => 'zero', 'in' => 0, 'atOrAfterNow' => false],
+            ['label' => 'zero string', 'in' => '0', 'atOrAfterNow' => false],
+            ['label' => 'sub-margin positive', 'in' => 30, 'atOrAfterNow' => false],
+            // is_numeric, but (int) saturation on this host maps it to 0 —
+            // measured, not assumed: clamps to already-expired, no crash.
+            ['label' => 'sci-notation overflow string', 'in' => '1e400', 'atOrAfterNow' => false],
+            ['label' => 'healthy lifetime', 'in' => 3600, 'atOrAfterNow' => true],
+            ['label' => 'healthy numeric string', 'in' => '3600', 'atOrAfterNow' => true],
+        ];
+
+        foreach ($deadlines as $arm) {
+            $deadline = $method->invoke(null, $arm['in']);
+            $this->assertIsInt($deadline, $arm['label'] . ' must produce a real deadline');
+
+            if ($arm['atOrAfterNow'] === true) {
+                $this->assertGreaterThan(
+                    hrtime(true),
+                    $deadline,
+                    $arm['label'] . ' must stay a future deadline',
+                );
+            } else {
+                $this->assertLessThanOrEqual(
+                    hrtime(true),
+                    $deadline,
+                    $arm['label'] . ' must clamp to already-expired (refresh on the next call)',
+                );
+            }
+        }
+    }
+
+    /**
+     * S-opensub-02 (finding 012): while one call's login is in flight, a
+     * second ensureConnected must COALESCE onto it — no second POST /login.
+     * The 31 s bound cannot be driven in a unit suite (nothing else can
+     * settle the login mid-nap here), so caller 2 is invoked from inside
+     * caller 1's login transport call with the documented test seam
+     * injecting an already-expired bound, pinning the expiry arms the
+     * method's own docblock promises: bounded wait, warn, render the
+     * once-per-process fault, PROCEED ANONYMOUSLY (no throw). After the
+     * outer login returns, the finally-release of the marker and the
+     * loginAttempted/token latch are pinned too (single login dial total).
+     */
+    public function test_concurrent_caller_coalesces_to_one_login_dial_and_the_expired_waiter_proceeds_anonymously(): void
+    {
+        $provider = $this->providerWithCredentials();
+
+        $logger = $this->warningRecorder();
+        $history = [];
+        /** @var array{inFlight: mixed, loggedIn: mixed, loginDials: mixed} $duringWait */
+        $duringWait = ['inFlight' => null, 'loggedIn' => null, 'loginDials' => null];
+
+        $ensure = new \ReflectionMethod(OpenSubtitlesProvider::class, 'ensureConnected');
+        $ensure->setAccessible(true);
+
+        $seam = new \ReflectionProperty(OpenSubtitlesProvider::class, 'loginWaitBoundOverride');
+        $seam->setAccessible(true);
+        $this->assertNull(
+            $seam->getValue(),
+            'the wait-bound seam must default to null so production keeps its real bound',
+        );
+
+        $nested = false;
+        $transport = function (string $method, string $url, array $headers, ?string $body) use (&$history, &$nested, &$duringWait, $provider, $ensure, $seam): array {
+            $history[] = ['method' => $method, 'url' => $url, 'headers' => $headers, 'body' => $body];
+
+            if (!$nested && str_ends_with($url, '/login')) {
+                $nested = true;
+
+                // Caller 2 arrives while caller 1's login POST is in flight.
+                $flight = new \ReflectionProperty(OpenSubtitlesProvider::class, 'loginInFlight');
+                $flight->setAccessible(true);
+                $duringWait['inFlight'] = $flight->getValue($provider);
+
+                $seam->setValue(null, static fn (): int => 0);
+
+                try {
+                    // Must not throw, and must not dial a second login.
+                    $ensure->invoke($provider);
+                } finally {
+                    $seam->setValue(null, null);
+                }
+
+                $duringWait['loggedIn'] = $provider->isLoggedIn();
+                $duringWait['loginDials'] = count(array_filter(
+                    $history,
+                    static fn (array $h): bool => str_ends_with($h['url'], '/login'),
+                ));
+            }
+
+            return str_ends_with($url, '/login')
+                ? self::response(200, '{"token":"tok-coalesced","expires_in":3600}')
+                : self::response(200, '{"data":[]}');
+        };
+
+        $install = new \ReflectionProperty(OpenSubtitlesProvider::class, 'transport');
+        $install->setAccessible(true);
+        $install->setValue($provider, $transport);
+
+        $this->resetCooperativeHostStatics();
+
+        try {
+            $log = $this->captureErrorLog(function () use ($provider, $logger): void {
+                $provider->onEnable($this->containerFor($logger));
+                $this->assertSame([], $provider->searchByImdbIdRaw('tt1'));
+            });
+        } finally {
+            $this->resetCooperativeHostStatics();
+        }
+
+        // Caller 2 ran strictly inside caller 1's in-flight window ...
+        $this->assertTrue(
+            $duringWait['inFlight'] === true,
+            'the nested caller must have observed the in-flight marker raised',
+        );
+        $this->assertSame(
+            1,
+            $duringWait['loginDials'],
+            'the nested caller must not dial a second POST /login',
+        );
+        $this->assertTrue(
+            $duringWait['loggedIn'] === false,
+            'the expired waiter proceeds anonymously',
+        );
+
+        // ... its expiry arm was rendered, exactly as the docblock promises:
+        $this->assertCount(
+            1,
+            array_filter(
+                $logger->warnings,
+                static fn (string $w): bool => str_contains($w, 'did not settle within the bounded wait'),
+            ),
+            'the bounded-wait timeout must warn exactly once',
+        );
+        $this->assertSame(
+            1,
+            substr_count($log, 'cooperative wait ran its FULL deadline'),
+            'the once-per-process fault report must fire for the unyielded waiter',
+        );
+
+        // ... and the outer flow completed normally: the finally released
+        // the marker, caller 1's login latched its token, and the business
+        // call rode it — coalescing held across the whole flow.
+        $flight = new \ReflectionProperty(OpenSubtitlesProvider::class, 'loginInFlight');
+        $flight->setAccessible(true);
+        $this->assertFalse(
+            $flight->getValue($provider),
+            'ensureConnected must release the in-flight marker in its finally',
+        );
+        $this->assertTrue(
+            $this->privateProperty($provider, 'loginAttempted') === true,
+            'the latch stays armed for the enable cycle after a successful login',
+        );
+        $this->assertTrue($provider->isLoggedIn());
+        $this->assertSame('Bearer tok-coalesced', $history[1]['headers']['Authorization'] ?? null);
+
+        $loginDials = array_filter($history, static fn (array $h): bool => str_ends_with($h['url'], '/login'));
+        $this->assertCount(1, $loginDials, 'exactly one login across the whole coalesced flow');
+        $this->assertCount(2, $history, 'one login plus one business call, nothing more');
+    }
+
+    /**
+     * S-opensub-02 (finding 012): the settled twin of the expiry arm. Once
+     * another caller's login has released the in-flight marker, a late
+     * waiter's ensureConnected must return quietly at the REAL production
+     * bound — no wait ran, so no timeout warning, no fault report, and no
+     * second login dial — while the latch (loginAttempted true, token not
+     * yet delivered) keeps it from racing ahead into a duplicate login.
+     */
+    public function test_login_waiter_returns_silently_when_the_marker_settles_before_it_awaits(): void
+    {
+        $provider = $this->providerWithCredentials();
+
+        $logger = $this->warningRecorder();
+        $history = [];
+        $nested = false;
+
+        $ensure = new \ReflectionMethod(OpenSubtitlesProvider::class, 'ensureConnected');
+        $ensure->setAccessible(true);
+
+        $transport = function (string $method, string $url, array $headers, ?string $body) use (&$history, &$nested, $provider, $ensure): array {
+            $history[] = ['method' => $method, 'url' => $url, 'headers' => $headers, 'body' => $body];
+
+            if (!$nested && str_ends_with($url, '/login')) {
+                $nested = true;
+
+                // The event loop settles caller 1's login before caller 2
+                // checks (no nap is needed on a single-threaded host to
+                // reach this arm): release the marker, leave the token not
+                // yet latched, then run caller 2 at the DEFAULT bound.
+                $this->setPrivateProperty($provider, 'loginInFlight', false);
+                $ensure->invoke($provider);
+            }
+
+            return str_ends_with($url, '/login')
+                ? self::response(200, '{"token":"tok-settled","expires_in":3600}')
+                : self::response(200, '{"data":[]}');
+        };
+
+        $install = new \ReflectionProperty(OpenSubtitlesProvider::class, 'transport');
+        $install->setAccessible(true);
+        $install->setValue($provider, $transport);
+
+        $this->resetCooperativeHostStatics();
+
+        $provider->onEnable($this->containerFor($logger));
+        $this->assertSame([], $provider->searchByImdbIdRaw('tt1'));
+
+        // Caller 2 coalesced onto the latch: loginAttempted is true and no
+        // token is latched YET, so it returned silently instead of awaiting
+        // or dialing. No warning, no fault report at all:
+        $this->assertSame([], $logger->warnings, 'a settled wait logs no timeout warning');
+        $this->assertFalse(
+            (new \ReflectionProperty(OpenSubtitlesProvider::class, 'coopFaultReported'))->getValue(),
+            'a settled wait must never render the fault report',
+        );
+
+        // And the flow totals stay one-login-one-business-call, with the
+        // outer login still latching its token afterwards.
+        $this->assertCount(2, $history, 'the settled waiter must not dial anything extra');
+        $this->assertTrue($provider->isLoggedIn());
+        $this->assertSame('Bearer tok-settled', $history[1]['headers']['Authorization'] ?? null);
+
+        $this->resetCooperativeHostStatics();
+    }
+
+    /**
+     * S-opensub-02 (carry-forward law from the S-opensub-01 verdict): the
+     * token shape that made 33b5718 absolute-terminate the guard — a
+     * trailing line feed under a bare-$ preg. Pinned as behavior: 'tok' +
+     * "\n" is REFUSED, never latched, its value never echoed to the log,
+     * and the follow-up call goes out with NO Authorization header at all
+     * (authHeaders() omits it while the token is null). Two-sided half: a
+     * legitimate 2048-char printable-ASCII token still latches VERBATIM at
+     * the cap boundary and rides `Bearer` byte-identical, and the refusal
+     * is classified transient so the retry dials exactly once more.
+     */
+    public function test_trailing_line_feed_token_is_refused_never_latched_and_never_rides_the_header(): void
+    {
+        $provider = $this->providerWithCredentials();
+
+        $logger = $this->warningRecorder();
+        $history = [];
+
+        $longToken = str_repeat('A', 2048);
+
+        $this->installFakeTransport($provider, [
+            self::response(200, (string) json_encode(['token' => "tok\n", 'expires_in' => 3600])),
+            self::response(200, '{"data":[]}'),
+            self::response(200, (string) json_encode(['token' => $longToken, 'expires_in' => 3600])),
+            self::response(200, '{"data":[]}'),
+        ], $history);
+
+        $provider->onEnable($this->containerFor($logger));
+
+        $this->assertSame([], $provider->searchByImdbIdRaw('tt1'));
+
+        $this->assertFalse($provider->isLoggedIn(), 'a trailing-LF token must never be latched');
+        $this->assertNull($this->privateProperty($provider, 'sessionToken'));
+        $this->assertNull($this->privateProperty($provider, 'tokenDeadlineNs'));
+        $this->assertTrue(
+            $this->privateProperty($provider, 'loginAttempted') === false,
+            'a malformed token is transient, not a confirmed rejection: the latch releases',
+        );
+
+        $this->assertCount(
+            1,
+            array_filter($logger->warnings, static fn (string $w): bool => str_contains($w, 'token rejected')),
+            'the refusal must be logged exactly once',
+        );
+        $this->assertStringNotContainsString(
+            "tok\n",
+            implode("\n", $logger->warnings),
+            'the rejected value must never be echoed back',
+        );
+
+        $this->assertArrayNotHasKey(
+            'Authorization',
+            $history[1]['headers'],
+            'the anonymous follow-up must carry no Authorization header at all',
+        );
+
+        $this->assertCount(
+            1,
+            array_filter($history, static fn (array $h): bool => str_ends_with($h['url'], '/login')),
+        );
+
+        // Two-sided half: the next call retries (transient classification)
+        // and a valid 2048-char token latches verbatim and rides unchanged.
+        $this->assertSame([], $provider->searchByImdbIdRaw('tt2'));
+
+        $this->assertTrue($provider->isLoggedIn());
+        $this->assertSame($longToken, $this->privateProperty($provider, 'sessionToken'));
+        $this->assertSame('Bearer ' . $longToken, $history[3]['headers']['Authorization'] ?? null);
+
+        $this->assertCount(
+            2,
+            array_filter($history, static fn (array $h): bool => str_ends_with($h['url'], '/login')),
+            'a refused token permits exactly one further dial, and that dial may latch',
+        );
+    }
+
+    /**
      * A 401 mid-session (token invalidated server-side) must invalidate,
      * re-login once, and retry the search transparently.
      */
@@ -5060,13 +5402,30 @@ final class OpenSubtitlesProviderTest extends TestCase
         $this->assertCount(0, $history, 'onEnable still does no HTTP');
     }
 
-    public function test_login_throws_when_http_request_fails(): void
+    /**
+     * S-opensub-02 (finding 043): the ratified login contract is
+     * non-throwing and anonymous (2c82ce6, see the login() docblock and
+     * test_failed_login_does_not_break_search). The previous version of
+     * this test accepted BOTH outcomes through a try/catch hedge ("that's
+     * also valid behavior") and asserted only isLoggedIn() — it stayed
+     * green even if login regressed to throwing. Pinned to exactly one
+     * outcome: ensureConnected RETURNS, the provider stays anonymous, the
+     * transient failure UNLATCHES loginAttempted, the backoff ladder is at
+     * its first strike (1 strike / 0 skips — the next call may dial, which
+     * is the observable difference from a confirmed rejection, pinned by
+     * test_confirmed_credential_rejection_stays_latched), and the fault is
+     * warned exactly once. The two-sided half then drives the retry: with
+     * a healthy transport the very next call logs in.
+     */
+    public function test_login_degrades_anonymously_when_http_request_fails(): void
     {
         $provider = new OpenSubtitlesProvider(
             apiKey: self::TEST_API_KEY,
             username: 'testuser',
             password: 'testpass',
         );
+
+        $logger = $this->warningRecorder();
 
         // Install a transport that throws for login
         $property = new \ReflectionProperty(OpenSubtitlesProvider::class, 'transport');
@@ -5075,23 +5434,49 @@ final class OpenSubtitlesProviderTest extends TestCase
             throw new OpenSubtitlesException('Connection failed');
         });
 
-        $provider->onEnable($this->stubContainer());
+        $provider->onEnable($this->containerFor($logger));
 
-        // EnsureConnected should trigger login which will throw, but it should be caught
-        // and login should fail gracefully - the provider should not be logged in
-        // This test verifies the catch block in login()
         $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'ensureConnected');
         $method->setAccessible(true);
 
-        // After ensureConnected fails login, the provider should not be logged in
-        // but should continue without throwing (graceful degradation)
-        try {
-            $method->invoke($provider);
-        } catch (OpenSubtitlesException $e) {
-            // If ensureConnected itself throws, that's also valid behavior
-        }
+        // NO try/catch: a throw here must surface as an error for this
+        // test — the contract is "login never breaks the caller".
+        $method->invoke($provider);
 
-        $this->assertFalse($provider->isLoggedIn());
+        $this->assertFalse($provider->isLoggedIn(), 'a failed login must leave the provider anonymous');
+        $this->assertTrue(
+            $this->privateProperty($provider, 'loginAttempted') === false,
+            'a transport failure is transient: the latch must release for a retry',
+        );
+        $this->assertTrue(
+            $this->privateProperty($provider, 'loginTransientStrikes') === 1,
+            'the first transport failure is exactly one strike',
+        );
+        $this->assertTrue(
+            $this->privateProperty($provider, 'loginBackoffRemaining') === 0,
+            'the first transient failure must not skip the next call',
+        );
+        $this->assertCount(
+            1,
+            array_filter($logger->warnings, static fn (string $w): bool => str_contains($w, 'login transport failed')),
+            'the transport fault must be warned exactly once',
+        );
+
+        // Two-sided half: the unlatched transient lets the NEXT call dial
+        // login again and latch (contrast the latched confirmed rejection,
+        // which never re-dials in the cycle).
+        $history = [];
+        $this->installFakeTransport($provider, [
+            self::response(200, (string) json_encode(['token' => 'tok-after-transient'])),
+        ], $history);
+        $method->invoke($provider);
+
+        $this->assertTrue($provider->isLoggedIn(), 'after a transient failure the next call must be able to log in');
+        $this->assertCount(
+            1,
+            array_filter($history, static fn (array $h): bool => str_ends_with($h['url'], '/login')),
+            'the retry dials exactly one login',
+        );
     }
 
     public function test_search_throws_when_http_request_fails(): void

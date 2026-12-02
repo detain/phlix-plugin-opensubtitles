@@ -920,8 +920,16 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     private function awaitLoginInFlight(): void
     {
         $startedNs = self::monotonicNs();
-        $deadlineNs = $startedNs
-            + (self::HTTP_TIMEOUT_SEC + 1) * self::NANOSECONDS_PER_SECOND;
+
+        // Production keeps the (HTTP_TIMEOUT_SEC + 1)-second cap; the seam
+        // ({@see $loginWaitBoundOverride}) lets waiter pins drive the expiry
+        // arms without paying 31 wall seconds.
+        $boundOverride = self::$loginWaitBoundOverride;
+        $boundSeconds = $boundOverride instanceof \Closure
+            ? (int) $boundOverride()
+            : self::HTTP_TIMEOUT_SEC + 1;
+
+        $deadlineNs = $startedNs + $boundSeconds * self::NANOSECONDS_PER_SECOND;
 
         // Measured, not assumed (finding 005): count the naps this wait
         // actually takes. A plain runtime gets exactly MAX_YIELD_NAPS and
@@ -2654,6 +2662,20 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * analysis — and consumed through an instanceof narrowing below.
      */
     private static mixed $cooperativeYieldProbe = null;
+
+    /**
+     * Test seam bounding the wait in {@see self::awaitLoginInFlight()}: a
+     * closure returning the bound in whole seconds; null keeps the
+     * production (HTTP_TIMEOUT_SEC + 1)-second cap (finding 012). The real
+     * 31-second bound cannot be driven inside a unit suite — no other
+     * coroutine exists to settle the login mid-nap — so the coalescing-
+     * waiter pins inject an expired bound through this seam and assert the
+     * documented expiry arms. Same shape as
+     * {@see $cooperativeYieldProbe}: deliberately left untyped — the only
+     * writer is reflection, invisible to static analysis — and consumed
+     * through the instanceof narrowing at the deadline computation.
+     */
+    private static mixed $loginWaitBoundOverride = null;
 
     /**
      * Loud once-per-process fault report when a cooperative wait completed
