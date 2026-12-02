@@ -3916,6 +3916,64 @@ final class OpenSubtitlesProviderTest extends TestCase
         $this->assertSame('identity', $history[1]['headers']['Accept-Encoding']);
     }
 
+    public function test_download_raw_scrubs_and_bounds_metadata_fields(): void
+    {
+        // A hostile file_name / message / reset_time must never smuggle a
+        // forged log line, control bytes, or a second filename into the
+        // download DTO (same discipline the exception path already applies).
+        $link = 'https://dl.opensubtitles.org/download/src/upload/12345.srt';
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $history = [];
+        $this->installFakeTransport($provider, [
+            self::response(200, (string) json_encode([
+                'link' => $link,
+                'file_name' => "mov\x00ie.srt\r\nforged log line",
+                'message' => "quota \x1b notice renewed in 2 hours.",
+                'reset_time' => "2\x00hours\r\nand 47 minutes",
+                'reset_time_utc' => '2026-07-13T23:59:59Z',
+                'remaining' => 18,
+            ])),
+            self::response(200, "1\n00:00:01,000 --> 00:00:02,000\nHi.\n"),
+        ], $history);
+        $provider->onEnable($this->stubContainer());
+
+        $raw = $provider->downloadRaw(998877);
+
+        $this->assertSame('movie.srtforged log line', $raw->fileName);
+        $this->assertSame('quota notice renewed in 2 hours.', $raw->quotaMessage);
+        $this->assertSame('2 hours and 47 minutes', $raw->resetTime);
+        $this->assertSame('2026-07-13T23:59:59Z', $raw->resetTimeUtc);
+        foreach ([$raw->fileName, $raw->quotaMessage, $raw->resetTime, $raw->resetTimeUtc] as $field) {
+            $this->assertDoesNotMatchRegularExpression('/[\x00-\x1F\x7F]/', (string) $field);
+        }
+    }
+
+    public function test_download_raw_bounds_oversized_metadata_fields(): void
+    {
+        // The provider's own quota/reset prose and reported filename have no
+        // size limit on the wire; the DTO must carry bounded copies.
+        $link = 'https://dl.opensubtitles.org/download/src/upload/12345.srt';
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $history = [];
+        $this->installFakeTransport($provider, [
+            self::response(200, (string) json_encode([
+                'link' => $link,
+                'file_name' => str_repeat('n', 3000) . '.srt',
+                'message' => str_repeat('A', 5000),
+                'reset_time' => str_repeat('Z', 400),
+            ])),
+            self::response(200, "1\n00:00:01,000 --> 00:00:02,000\nHi.\n"),
+        ], $history);
+        $provider->onEnable($this->stubContainer());
+
+        $raw = $provider->downloadRaw(998877);
+
+        $this->assertSame(str_repeat('n', 196) . '.srt', $raw->fileName);
+        $this->assertSame(str_repeat('A', 256) . '...', $raw->quotaMessage);
+        $this->assertSame(str_repeat('Z', 64) . '...', $raw->resetTime);
+        $this->assertNull($raw->resetTimeUtc);
+    }
+
     // ---------------------------------------------------------------------
     // UTF-8 honesty (review opensubtitles__srphp C1 — garbage-as-SRT poisoning)
     // ---------------------------------------------------------------------
@@ -3953,6 +4011,68 @@ final class OpenSubtitlesProviderTest extends TestCase
 
         $this->assertSame($content, $file->content);
         $this->assertSame('UTF-8', $file->encoding);
+    }
+
+    public function test_download_fails_loud_when_valid_utf8_content_carries_nul_bytes(): void
+    {
+        // A valid-UTF-8 payload with embedded NUL bytes (the shape of BOM-less
+        // UTF-16, or a binary mis-label) must not be written to disk as a
+        // 'subtitle' — SRT/ASS/VTT never legitimately carry NUL.
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $history = [];
+        $this->installFakeTransport($provider, [
+            $this->linkResponse(),
+            self::response(200, "1\n00:00:01,000 --> 00:00:02,000\nhi\x00there\n"),
+        ], $history);
+        $provider->onEnable($this->stubContainer());
+
+        $this->expectException(OpenSubtitlesException::class);
+        $this->expectExceptionMessageMatches('/NUL\/ESC control bytes/');
+
+        $provider->download(self::candidate('998877', 'en', 'srt', 'rel'));
+    }
+
+    public function test_download_fails_loud_when_valid_utf8_content_carries_escape_sequences(): void
+    {
+        // ESC is legal UTF-8 and the sole introducer of terminal escape
+        // sequences; subtitle formats never legitimately carry it.
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $history = [];
+        $this->installFakeTransport($provider, [
+            $this->linkResponse(),
+            self::response(200, "1\n00:00:01,000 --> 00:00:02,000\n\x1b[31mred text\x1b[0m\n"),
+        ], $history);
+        $provider->onEnable($this->stubContainer());
+
+        $this->expectException(OpenSubtitlesException::class);
+        $this->expectExceptionMessageMatches('/NUL\/ESC control bytes/');
+
+        $provider->download(self::candidate('998877', 'en', 'srt', 'rel'));
+    }
+
+    public function test_download_fails_loud_on_bom_less_utf16_content(): void
+    {
+        // Plain text encoded as UTF-16LE alternates ASCII bytes with NUL and
+        // remains valid UTF-8 — the encoding gate alone cannot see it. The
+        // NUL/ESC gate downstream is what keeps it off the disk.
+        $utf16le = (string) mb_convert_encoding("1\n00:00:01,000 --> 00:00:02,000\nHello.\n", 'UTF-16LE');
+        self::assertTrue(
+            mb_check_encoding($utf16le, 'UTF-8'),
+            'expected BOM-less UTF-16LE to still parse as valid UTF-8 (the hazard this gate closes)',
+        );
+
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $history = [];
+        $this->installFakeTransport($provider, [
+            $this->linkResponse(),
+            self::response(200, $utf16le),
+        ], $history);
+        $provider->onEnable($this->stubContainer());
+
+        $this->expectException(OpenSubtitlesException::class);
+        $this->expectExceptionMessageMatches('/NUL\/ESC control bytes/');
+
+        $provider->download(self::candidate('998877', 'en', 'srt', 'rel'));
     }
 
     // ---------------------------------------------------------------------
@@ -4883,6 +5003,36 @@ final class OpenSubtitlesProviderTest extends TestCase
             'extensionless provider name with empty format uses default' => ['movie', null, 'en', '', 'movie.srt'],
             'extensionless provider name format scrubbed' => ['movie', null, 'en', "s/r\x01t", 'movie.srt'],
             'provider name with its own extension kept verbatim' => ['movie.sub', null, 'en', 'srt', 'movie.sub'],
+            // Finding 008: an unbounded provider file_name would otherwise be
+            // persisted by the host — the cap keeps the extension on a char
+            // boundary, so only the stem is ever trimmed.
+            'overlong ascii name is capped with extension kept' => [
+                str_repeat('a', 300) . '.srt',
+                null,
+                'en',
+                'srt',
+                str_repeat('a', 196) . '.srt',
+            ],
+            'overlong multibyte name caps on a char boundary' => [
+                str_repeat("\xC3\xA9", 150) . '.srt',
+                null,
+                'en',
+                'srt',
+                str_repeat("\xC3\xA9", 98) . '.srt',
+            ],
+            'extension longer than the cap is cut' => [
+                'x.' . str_repeat('a', 250),
+                null,
+                'en',
+                'srt',
+                'x.' . str_repeat('a', 198),
+            ],
+            // Finding 049: DEL and C1-range bytes join the scrub class; a
+            // valid UTF-8 multibyte letter must NOT be mistaken for one.
+            'del byte in provider name removed' => ["mov\x7fie.srt", null, 'en', 'srt', 'movie.srt'],
+            'stray c1 byte in provider name removed' => ["mov\x85ie.srt", null, 'en', 'srt', 'movie.srt'],
+            'multibyte letter is not mistaken for a c1 byte' => ["m\xC4\x85o.srt", null, 'en', 'srt', "m\xC4\x85o.srt"],
+            'nul-only provider name falls back' => ["\x00", null, 'en', 'srt', 'subtitle.en.srt'],
         ];
     }
 
@@ -6171,6 +6321,69 @@ final class OpenSubtitlesProviderTest extends TestCase
         $result = self::candidatesOf($method->invoke($provider, $raw, 'hash'), 'mapCandidates result');
         $this->assertCount(1, $result);
         $this->assertSame('999', $result[0]->downloadId);
+    }
+
+    public function test_map_candidates_scrubs_control_bytes_from_labels(): void
+    {
+        // Candidate labels are user-facing render data and the raw search
+        // payload is untrusted: control bytes must die at the parse boundary,
+        // not in whatever UI later displays the row (finding 035).
+        $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'mapCandidates');
+        $method->setAccessible(true);
+
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+
+        $raw = [
+            [
+                'id' => '1',
+                'language' => "en\x00-US",
+                'format' => "sr\x1bt",
+                'downloads' => 10,
+                'filename' => "a\r\nb.srt",
+                'imdb_id' => null,
+                'file_id' => 4242,
+                'rating' => null,
+                'hearing_impaired' => false,
+                'fps' => null,
+                'files' => [['file_id' => 4242, 'file_name' => 'a.srt', 'cd_number' => 1]],
+            ],
+        ];
+
+        $result = self::candidatesOf($method->invoke($provider, $raw, 'hash'), 'mapCandidates result');
+        $this->assertCount(1, $result);
+        $this->assertSame('en-US', $result[0]->language);
+        $this->assertSame('srt', $result[0]->format);
+        $this->assertSame('ab.srt', $result[0]->releaseName);
+    }
+
+    public function test_map_candidates_drops_row_whose_language_scrubs_empty(): void
+    {
+        // A row whose required label is nothing but control bytes carries no
+        // displayable language — drop it fail-closed, the same way a missing
+        // file_id is dropped, instead of minting an empty-string candidate.
+        $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'mapCandidates');
+        $method->setAccessible(true);
+
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+
+        $raw = [
+            [
+                'id' => '1',
+                'language' => "\x1b",
+                'format' => 'srt',
+                'downloads' => 10,
+                'filename' => 'movie.srt',
+                'imdb_id' => null,
+                'file_id' => 4242,
+                'rating' => null,
+                'hearing_impaired' => false,
+                'fps' => null,
+                'files' => [['file_id' => 4242, 'file_name' => 'movie.srt', 'cd_number' => 1]],
+            ],
+        ];
+
+        $result = self::candidatesOf($method->invoke($provider, $raw, 'hash'), 'mapCandidates result');
+        $this->assertCount(0, $result);
     }
 
     public function test_filter_subtitles_handles_missing_attributes(): void

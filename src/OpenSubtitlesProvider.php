@@ -350,6 +350,17 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     private const API_MESSAGE_EXCERPT_BYTES = 256;
 
     /**
+     * Byte budget for a suggested subtitle filename.
+     *
+     * The provider reports `file_name` with no length bound and the host
+     * persists the suggested filename we hand back, so kilobytes of name
+     * would be a stored payload, not a filename. 200 bytes sits under the
+     * 255-byte NAME_MAX floor of common filesystems with room for the
+     * extension to survive the cut (finding 008).
+     */
+    private const FILENAME_MAX_BYTES = 200;
+
+    /**
      * Joined onto the remembered (period-free) quota message when a download
      * is refused locally inside an exhausted quota window, e.g. "You have
      * downloaded your allowed 20 subtitles for 24h; not retried locally until
@@ -1480,6 +1491,17 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             throw new OpenSubtitlesException('Downloaded subtitle content is not valid UTF-8');
         }
 
+        // UTF-8 validity alone does not mean the payload is renderable text:
+        // BOM-less UTF-16 (whose ASCII half alternates NUL bytes) and ESC
+        // sequences both sail through `mb_check_encoding()`, yet no SRT/ASS/VTT
+        // file legitimately carries them. Reject both so the 'UTF-8' label the
+        // host trusts also means "subtitle-shaped" (finding 004).
+        if (str_contains($raw->content, "\x00") || str_contains($raw->content, "\x1B")) {
+            $this->logger->error('OpenSubtitles download failed: content carries NUL/ESC control bytes');
+
+            throw new OpenSubtitlesException('Downloaded subtitle content carries NUL/ESC control bytes');
+        }
+
         return new SubtitleFile(
             language: $language,
             format: $format,
@@ -2069,9 +2091,19 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             );
         }
 
-        $fileName = is_string($data['file_name'] ?? null)
-            ? $data['file_name']
-            : "subtitle.{$this->format}";
+        // The DTO fields below share the exception path's single-line
+        // discipline (finding 007): control bytes scrubbed, size bounded,
+        // absent-or-nothing reads as the fallback. The basename conversion
+        // stays in safeFilename() when the SubtitleFile is composed — the
+        // raw pass-through here must never smuggle forged log lines or
+        // unbounded names onto the DTO.
+        $fileName = "subtitle.{$this->format}";
+        if (is_string($data['file_name'] ?? null)) {
+            $reported = self::capFilenameBytes(self::scrubControlChars($data['file_name']));
+            if ($reported !== '') {
+                $fileName = $reported;
+            }
+        }
 
         // The link is a raw, response-supplied URL to a foreign host. Refuse
         // to fetch it in the clear, refuse hosts outside the OpenSubtitles
@@ -2118,9 +2150,9 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             fileName: $fileName,
             requestsUsed: is_int($data['requests'] ?? null) ? $data['requests'] : null,
             downloadsRemaining: $remaining,
-            quotaMessage: is_string($data['message'] ?? null) ? $data['message'] : null,
-            resetTime: is_string($data['reset_time'] ?? null) ? $data['reset_time'] : null,
-            resetTimeUtc: is_string($data['reset_time_utc'] ?? null) ? $data['reset_time_utc'] : null,
+            quotaMessage: self::apiFieldExcerpt($data['message'] ?? null, self::API_MESSAGE_EXCERPT_BYTES),
+            resetTime: self::apiFieldExcerpt($data['reset_time'] ?? null),
+            resetTimeUtc: self::apiFieldExcerpt($data['reset_time_utc'] ?? null),
         );
     }
 
@@ -3857,20 +3889,23 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
 
             $downloadId = (string) $row['file_id'];
 
-            // No format fallback here: the parse boundary in
-            // {@see filterSubtitles()} is the single source of that law —
-            // every row already carries the file-name extension or the
-            // caller's preferred format, both non-empty by construction.
-            // No language fallback here: the parse boundary in
-            // {@see filterSubtitles()} is the single source of that law — rows
-            // without a usable (trimmed, non-empty) language were already
-            // skipped there, never relabeled a default.
+            // Search metadata is API-supplied verbatim (finding 035): scrub
+            // the control bytes at the parse boundary before they reach a
+            // candidate label. Required fields fail closed — a language or
+            // format that is nothing but unrenderable bytes carries no usable
+            // identity, so the row is dropped the same way a zero file_id is.
+            $language = self::scrubRequiredField($row['language']);
+            $format = self::scrubRequiredField($row['format']);
+            if ($language === null || $format === null) {
+                continue;
+            }
+
             $candidates[] = new SubtitleCandidate(
                 provider: self::SOURCE_NAME,
-                language: $row['language'],
+                language: $language,
                 downloadId: $downloadId,
-                releaseName: $row['filename'],
-                format: $row['format'],
+                releaseName: self::scrubControlChars($row['filename']),
+                format: $format,
                 matchedBy: $matchedBy,
                 rating: $row['rating'],
                 downloadCount: $row['downloads'],
@@ -3967,8 +4002,10 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         string $language,
         string $format,
     ): string {
-        // Base name only — strip any directory components and control chars.
-        $base = (string) preg_replace('#[\x00-\x1F/\\\\]+#', '', basename(trim($providerName)));
+        // Base name only — strip any directory components, then run the one
+        // scrubber (C0, DEL and C1 controls alike, finding 049) so both the
+        // provider branch and the fallback branch share identical removal law.
+        $base = self::scrubControlChars(str_replace(['/', '\\'], '', basename(trim($providerName))));
 
         // The parent-directory token joins out of a storage path; with the
         // scrub applied first it can also be the residue of a hostile name, so
@@ -3983,13 +4020,17 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             // The fallback interpolates configured format/language and
             // API-reported values — none validated upstream — so it gets the
             // same single scrub the provider branch received.
-            $base = (string) preg_replace('#[\x00-\x1F/\\\\]+#', '', $base);
+            $base = self::scrubControlChars(str_replace(['/', '\\'], '', $base));
         } elseif (pathinfo($base, PATHINFO_EXTENSION) === '') {
             // An extensionless provider name still gets a format extension;
             // the appended format is unvalidated, so it is scrubbed too.
             $base .= '.' . ($format !== '' ? $format : self::DEFAULT_FORMAT);
-            $base = (string) preg_replace('#[\x00-\x1F/\\\\]+#', '', $base);
+            $base = self::scrubControlChars(str_replace(['/', '\\'], '', $base));
         }
+
+        // Bound the accepted name — the provider can report a file_name of
+        // any size and the host persists what we suggest (finding 008).
+        $base = self::capFilenameBytes($base);
 
         // A composition that scrubs down to a degenerate token still must not
         // escape the directory the host joins it into.
@@ -4007,6 +4048,85 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     private static function isDegenerateFilename(string $name): bool
     {
         return $name === '' || $name === '.' || $name === '..';
+    }
+
+    /**
+     * Strip the un-renderable bytes from a provider-supplied label: the C0
+     * controls (including NUL), DEL, and the C1 controls (the family a naive
+     * 0x00-0x1F class silently lets through — a stray 0x85 NEL and DEL both
+     * survive such a scrub, finding 049).
+     *
+     * A payload that is valid UTF-8 is scrubbed in CODE-POINT space (the /u
+     * modifier), so a legitimate multi-byte letter (U+0105 'ą', whose bytes
+     * would collide with a raw 0x85 byte-scan) is preserved and only the true
+     * U+0080-U+009F C1 controls are removed. A payload that is not valid
+     * UTF-8 falls back to a byte-wise scan — the raw 0x80-0x9F bytes are the
+     * very garbage the finding names, and there is no character claim to
+     * honor in foreign-encoded input.
+     *
+     * @param string $value Raw provider/config string (any encoding).
+     *
+     * @return string The same string with every control code point removed.
+     */
+    private static function scrubControlChars(string $value): string
+    {
+        if ($value === '') {
+            return '';
+        }
+
+        if (mb_check_encoding($value, 'UTF-8')) {
+            return (string) preg_replace('#[\x{00}-\x{1F}\x{7F}\x{80}-\x{9F}]+#u', '', $value);
+        }
+
+        return (string) preg_replace('#[\x00-\x1F\x7F\x80-\x9F]+#', '', $value);
+    }
+
+    /**
+     * Scrub a required (non-empty) provider label field, failing closed to
+     * null when nothing renderable survives the control sweep so the caller
+     * can drop the whole row rather than emit a blank language/format.
+     *
+     * @param string $value Raw field, declared non-empty upstream but only by
+     *        construction — a value that is all control bytes scrubs empty.
+     *
+     * @return non-empty-string|null A renderable non-empty string, or null.
+     */
+    private static function scrubRequiredField(string $value): ?string
+    {
+        $scrubbed = self::scrubControlChars($value);
+
+        return $scrubbed !== '' ? $scrubbed : null;
+    }
+
+    /**
+     * Bound a filename to {@see self::FILENAME_MAX_BYTES} without ever
+     * splitting a UTF-8 sequence (finding 008). The extension is kept intact
+     * when the budget allows it; only the stem is trimmed to make room, so a
+     * kilobyte `file_name` still ends in its real extension rather than a
+     * mid-word cut.
+     *
+     * @param string $name A filename already control-scrubbed (never empty of
+     *        substance — the caller's degenerate guard runs after this).
+     *
+     * @return string The name, capped at FILENAME_MAX_BYTES on a char boundary.
+     */
+    private static function capFilenameBytes(string $name): string
+    {
+        if (strlen($name) <= self::FILENAME_MAX_BYTES) {
+            return $name;
+        }
+
+        $extension = pathinfo($name, PATHINFO_EXTENSION);
+        $suffix = $extension === '' ? '' : '.' . $extension;
+
+        // The extension itself already blows the budget: a bare cut wins.
+        if (strlen($suffix) >= self::FILENAME_MAX_BYTES) {
+            return (string) mb_strcut($name, 0, self::FILENAME_MAX_BYTES, 'UTF-8');
+        }
+
+        $stem = (string) mb_strcut($name, 0, self::FILENAME_MAX_BYTES - strlen($suffix), 'UTF-8');
+
+        return $stem === '' ? substr($name, 0, self::FILENAME_MAX_BYTES) : $stem . $suffix;
     }
 
     /**
