@@ -1942,6 +1942,53 @@ final class OpenSubtitlesProviderTest extends TestCase
         $this->assertSame(self::TEST_API_KEY, $history[0]['headers']['Api-Key']);
     }
 
+    /**
+     * Era test for release-identity honesty (finding phlix-opensubtitles-015):
+     * the three places this plugin states its version — pluginVersion() (the
+     * internal single source), plugin.json's `version` field, and the wire
+     * User-Agent — must always agree. It exists because HEAD carried ten
+     * `@since 0.6.1` docblock stamps for a release that never existed in the
+     * manifest, under-reporting the contact identity OpenSubtitles' ToS
+     * requires. Manifest bumping is the owner's release ritual; this pin is
+     * what keeps the ritual honest: any version drift that separates the
+     * internal identity from the manifest or the UA reddens here.
+     */
+    public function test_release_identity_plugin_version_equals_manifest_equals_user_agent(): void
+    {
+        $manifestPath = dirname(__DIR__, 2) . '/plugin.json';
+        /** @var array<string, mixed> $manifest */
+        $manifest = json_decode((string) file_get_contents($manifestPath), true);
+        $manifestVersion = $manifest['version'];
+        $this->assertIsString($manifestVersion);
+        $this->assertNotSame('', $manifestVersion);
+
+        // Read pluginVersion() from its own disk state: drop any value a
+        // previous test cached through the malformed-manifest arms.
+        $cached = new \ReflectionProperty(OpenSubtitlesProvider::class, 'cachedPluginVersion');
+        $cached->setAccessible(true);
+        $cached->setValue(null, null);
+
+        $pluginVersion = new \ReflectionMethod(OpenSubtitlesProvider::class, 'pluginVersion');
+        $pluginVersion->setAccessible(true);
+        $reportedVersion = $pluginVersion->invoke(null);
+
+        $this->assertSame(
+            $manifestVersion,
+            $reportedVersion,
+            'pluginVersion() must equal the plugin.json version — the manifest is the single source',
+        );
+
+        $userAgent = new \ReflectionMethod(OpenSubtitlesProvider::class, 'userAgent');
+        $userAgent->setAccessible(true);
+        $ua = $userAgent->invoke(null);
+
+        $this->assertSame(
+            'Phlix-Plugin-OpenSubtitles/' . $manifestVersion . ' (+https://github.com/detain/phlix-plugin-opensubtitles)',
+            $ua,
+            'the User-Agent must carry exactly the manifest identity pluginVersion() reports',
+        );
+    }
+
     // ---------------------------------------------------------------------
     // moviehash — the OpenSubtitles OSDb hash algorithm
     // ---------------------------------------------------------------------

@@ -191,7 +191,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * spare; past it the least-recently-used idle host is evicted
      * ({@see httpClientFor()}).
      *
-     * @since 0.6.1
+     * @since 0.6.0
      */
     private const MAX_HTTP_CLIENT_HOSTS = 8;
 
@@ -1074,7 +1074,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *     files: list<array{file_id: int, file_name: ?string, cd_number: int}>
      * }>, 1: bool} the results plus whether the hash leg produced them
      *
-     * @since 0.6.1
+     * @since 0.6.0
      */
     private static function hashThenFilenameSearch(string $path, callable $byHash, callable $byFilename): array
     {
@@ -2185,7 +2185,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * re-resolve differently than the client's own dial anyway (DNS
      * rebinding), so the honest boundary here is the name itself.
      *
-     * @since 0.6.1
+     * @since 0.6.0
      */
     private static function isTrustedDownloadLink(string $url): bool
     {
@@ -2680,7 +2680,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *
      * @throws OpenSubtitlesException When the URL carries no host to verify.
      *
-     * @since 0.6.1
+     * @since 0.6.0
      */
     private static function requestHost(string $url): string
     {
@@ -2735,7 +2735,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *
      * @return bool False when every cached host is in flight (nothing evicted).
      *
-     * @since 0.6.1
+     * @since 0.6.0
      */
     private function evictLeastRecentlyUsedHttpClient(): bool
     {
@@ -2789,7 +2789,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *
      * @return int Number of idle sockets closed.
      *
-     * @since 0.6.1
+     * @since 0.6.0
      */
     private static function closeHttpClient(Client $client): int
     {
@@ -3057,7 +3057,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * @throws OpenSubtitlesException When `$imdbId` is not digits with an
      *                                optional `tt` prefix.
      *
-     * @since 0.6.1
+     * @since 0.6.0
      */
     private static function canonicalImdbId(string $imdbId): string
     {
@@ -3087,7 +3087,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * @return string Single-line bounded excerpt (`'...'`-marked when
      *         truncated; an all-whitespace input legitimately yields '').
      *
-     * @since 0.6.1
+     * @since 0.6.0
      */
     private static function safeMessageExcerpt(string $value, int $maxLength = 64): string
     {
@@ -3404,7 +3404,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *
      * @phpstan-assert-if-false non-empty-string $name
      *
-     * @since 0.6.1
+     * @since 0.6.0
      */
     private static function isDegenerateFilename(string $name): bool
     {
@@ -3467,7 +3467,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *
      * @return int|null
      *
-     * @since 0.6.1
+     * @since 0.6.0
      */
     private static function intOrNull(mixed $value): ?int
     {
