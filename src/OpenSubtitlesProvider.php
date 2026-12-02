@@ -11,6 +11,8 @@ declare(strict_types=1);
 
 namespace Phlix\PluginOpenSubtitles;
 
+use DateTimeImmutable;
+use DateTimeZone;
 use Phlix\Shared\Plugin\ConfigurableInterface;
 use Phlix\Shared\Plugin\LifecycleInterface;
 use Phlix\Shared\Plugin\Manifest;
@@ -263,6 +265,22 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     private const MAX_LATCH_WINDOW_SEC = 86_400;
 
     /**
+     * Nanoseconds per second, the scale factor between the window lengths the
+     * API advertises (seconds) and the monotonic instants the latch and wait
+     * deadlines are held in ({@see hrtime()}, {@see monotonicNs()}).
+     */
+    private const NANOSECONDS_PER_SECOND = 1_000_000_000;
+
+    /**
+     * Nap length (microseconds) of the cooperative wait loops — the estate's
+     * canonical 1 ms yield ({@see awaitLoginInFlight()},
+     * {@see httpRequest()}): fine enough that a settled future is observed
+     * within a millisecond, coarse enough that idle polling never spins a
+     * resident worker.
+     */
+    private const WAIT_NAP_USEC = 1_000;
+
+    /**
      * Byte budget for an API-supplied `message` interpolated into a log line
      * or exception message. Generous enough for the real quota notice
      * (~150 bytes: "You have downloaded your allowed 20 subtitles for 24h.
@@ -382,11 +400,16 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     private bool $loginAttempted = false;
 
     /**
-     * Unix timestamp after which {@see $sessionToken} must be treated as dead
-     * (derived from the login response's `expires_in` minus the safety
-     * margin), or null when the response advertised no usable deadline.
+     * Monotonic instant (nanoseconds, {@see monotonicNs()}) after which
+     * {@see $sessionToken} must be treated as dead (derived from the login
+     * response's `expires_in` minus the safety margin), or null when the
+     * response advertised no usable deadline.
+     *
+     * Held on the monotonic clock rather than as a Unix timestamp so an NTP
+     * step or wall-clock adjustment can never advance or rewind the expiry
+     * under the resident worker (finding 022).
      */
-    private ?int $tokenExpiresAt = null;
+    private ?int $tokenDeadlineNs = null;
 
     /**
      * True while a login round-trip is being pumped, so concurrent callers
@@ -400,8 +423,20 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * future `reset_time_utc` — the orchestrator's multi-file loop must not
      * storm an already-exhausted quota window. Clamped to
      * {@see MAX_LATCH_WINDOW_SEC} from the latching response.
+     *
+     * The wall hold is the human-facing record (logs, exception text);
+     * {@see $quotaDeadlineNs} is the matching monotonic instant the guards
+     * count against. Written and cleared in lockstep.
      */
     private ?int $quotaBlockedUntil = null;
+
+    /**
+     * Monotonic instant (nanoseconds, {@see monotonicNs()}) of the same hold
+     * carried by {@see $quotaBlockedUntil} — guards decide on this, so an NTP
+     * step across the window boundary cannot open the latch early or keep it
+     * shut past its advertised horizon (finding 022).
+     */
+    private ?int $quotaDeadlineNs = null;
 
     /**
      * Unix timestamp until which business calls are refused locally (zero
@@ -417,8 +452,18 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * login, so a login 429 also refuses its own call's business dial: the
      * API has declared the client rate-limited, and that dial would only
      * deepen the hole.
+     *
+     * The wall hold labels the window ({@see $rateDeadlineNs} is the matching
+     * monotonic instant the guards count against); both are written and
+     * cleared in lockstep.
      */
     private ?int $rateLimitedUntil = null;
+
+    /**
+     * Monotonic instant (nanoseconds, {@see monotonicNs()}) of the same hold
+     * carried by {@see $rateLimitedUntil} (finding 022).
+     */
+    private ?int $rateDeadlineNs = null;
 
     /**
      * Quota-window context remembered for the local refusal so the surfaced
@@ -543,10 +588,12 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     {
         $this->sessionToken = null;
         $this->loginAttempted = false;
-        $this->tokenExpiresAt = null;
+        $this->tokenDeadlineNs = null;
         $this->loginInFlight = false;
         $this->quotaBlockedUntil = null;
+        $this->quotaDeadlineNs = null;
         $this->rateLimitedUntil = null;
+        $this->rateDeadlineNs = null;
         $this->quotaMessage = null;
         $this->quotaResetTime = null;
         $this->quotaResetTimeUtc = null;
@@ -736,19 +783,19 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * proceeds without a token — login is optional by contract, and looping
      * forever is never an option in a resident worker.
      *
-     * The bound is approximate: each iteration assumes its full 10ms nap
-     * elapsed (no clock read), so scheduler latency can stretch the real wait.
+     * The bound is real time: the loop takes one deadline on the monotonic
+     * clock ({@see monotonicNs()}) and naps {@see WAIT_NAP_USEC} per yield, so
+     * scheduler latency stretches the naps, never the total wait.
      *
      * @return void
      */
     private function awaitLoginInFlight(): void
     {
-        $maxWait = self::HTTP_TIMEOUT_SEC + 1.0;
-        $waited = 0.0;
+        $deadlineNs = self::monotonicNs()
+            + (self::HTTP_TIMEOUT_SEC + 1) * self::NANOSECONDS_PER_SECOND;
 
-        while ($this->loginInFlight && $waited < $maxWait) {
-            usleep(10_000); // 10ms
-            $waited += 0.01;
+        while ($this->loginInFlight && self::monotonicNs() < $deadlineNs) {
+            usleep(self::WAIT_NAP_USEC);
         }
 
         if ($this->loginInFlight) {
@@ -763,7 +810,9 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      */
     private function sessionTokenIsExpired(): bool
     {
-        return $this->tokenExpiresAt !== null && time() >= $this->tokenExpiresAt;
+        $deadlineNs = $this->tokenDeadlineNs;
+
+        return $deadlineNs !== null && self::monotonicNs() >= $deadlineNs;
     }
 
     /**
@@ -774,7 +823,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     private function invalidateSession(): void
     {
         $this->sessionToken = null;
-        $this->tokenExpiresAt = null;
+        $this->tokenDeadlineNs = null;
         $this->loginAttempted = false;
     }
 
@@ -799,12 +848,13 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     }
 
     /**
-     * Local expiry deadline for a freshly obtained token: `expires_in`
-     * seconds minus the {@see TOKEN_EXPIRY_SAFETY_SEC} margin. A missing,
-     * non-numeric, negative, or already-insane value yields null (no local
-     * deadline — the token simply lives until the enable cycle resets it),
-     * and a remaining lifetime at or below the margin yields "now" so the
-     * very next call refreshes.
+     * Monotonic expiry deadline for a freshly obtained token: `expires_in`
+     * seconds minus the {@see TOKEN_EXPIRY_SAFETY_SEC} margin, armed on the
+     * {@see monotonicNs()} clock so an NTP step cannot move the deadline.
+     * A missing, non-numeric, negative, or already-insane value yields null
+     * (no local deadline — the token simply lives until the enable cycle
+     * resets it), and a remaining lifetime at or below the margin yields
+     * "now" so the very next call refreshes.
      */
     private static function tokenDeadlineFrom(mixed $expiresIn): ?int
     {
@@ -818,11 +868,12 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             return null;
         }
 
-        if ($seconds <= self::TOKEN_EXPIRY_SAFETY_SEC) {
-            return time();
-        }
+        $lifetime = max($seconds - self::TOKEN_EXPIRY_SAFETY_SEC, 0);
+        // Saturate before scaling: an absurd `expires_in` must not overflow
+        // the nanosecond multiplication into a float (still ~292 years).
+        $lifetime = min($lifetime, intdiv(PHP_INT_MAX, self::NANOSECONDS_PER_SECOND));
 
-        return time() + ($seconds - self::TOKEN_EXPIRY_SAFETY_SEC);
+        return self::monotonicNs() + $lifetime * self::NANOSECONDS_PER_SECOND;
     }
 
     /**
@@ -894,7 +945,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         $data = json_decode($response['body'], true);
         if (is_array($data) && isset($data['token']) && is_string($data['token'])) {
             $this->sessionToken = $data['token'];
-            $this->tokenExpiresAt = self::tokenDeadlineFrom($data['expires_in'] ?? null);
+            $this->tokenDeadlineNs = self::tokenDeadlineFrom($data['expires_in'] ?? null);
             $this->logger->info('OpenSubtitles login successful');
         } else {
             $this->loginAttempted = false;
@@ -1899,7 +1950,9 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * Uses the canonical cooperative-wait pattern documented in phlix-server
      * `CLAUDE.md`: the request callbacks flip a shared `done` flag and the loop
      * yields (`usleep`) to the event loop until the response arrives or the
-     * timeout elapses. A closure `$transport` seam short-circuits this for tests.
+     * timeout elapses — a real-time bound measured on the monotonic clock in
+     * {@see WAIT_NAP_USEC} millisecond naps. A closure `$transport` seam
+     * short-circuits this for tests.
      *
      * Returns the status code and body for EVERY HTTP response (including 4xx /
      * 5xx) rather than throwing on error status — callers inspect the status.
@@ -1998,13 +2051,12 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
 
             // Cooperative wait — yields to the event loop (Swoole coroutine hooks
             // make usleep yield), allowing other tasks to proceed meanwhile.
-            // The bound is approximate: each iteration assumes its full 10ms
-            // nap elapsed (no clock read), so scheduler latency can stretch it.
-            $maxWait = self::HTTP_TIMEOUT_SEC + 1.0;
-            $waited = 0.0;
-            while (!$state['done'] && $waited < $maxWait) {
-                usleep(10_000); // 10ms
-                $waited += 0.01;
+            // One real-time deadline on the monotonic clock: scheduler latency
+            // stretches the naps, never the total bound (finding 022).
+            $deadlineNs = self::monotonicNs()
+                + (self::HTTP_TIMEOUT_SEC + 1) * self::NANOSECONDS_PER_SECOND;
+            while (!$state['done'] && self::monotonicNs() < $deadlineNs) {
+                usleep(self::WAIT_NAP_USEC);
             }
         } finally {
             // Present: marked above and only ever released by its own marker.
@@ -2252,16 +2304,19 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             $delta = (int) $retryAfter;
             $until = $delta > self::MAX_LATCH_WINDOW_SEC ? PHP_INT_MAX : $now + $delta;
         } else {
-            $until = strtotime($retryAfter);
+            // An HTTP-date WITHOUT an explicit zone is a UTC value (finding
+            // 006): bare strtotime() anchored it to the host timezone and
+            // skewed the latch by the host offset.
+            $until = self::parseUtcTimestamp($retryAfter);
         }
 
-        if (!is_int($until) || $until <= $now) {
+        if ($until === null || $until <= $now) {
             return;
         }
 
         $until = $this->clampLatchHorizon($until, $now, 'rate-limit', $retryAfter);
 
-        $this->rateLimitedUntil = $until;
+        $this->latchRateWindow($until, $now);
         $this->logger->warning(
             'OpenSubtitles rate-limited (HTTP 429); requests deferred locally until ' . gmdate('c', $until),
         );
@@ -2299,6 +2354,85 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     }
 
     /**
+     * Read the monotonic clock as nanoseconds, coerced to int: `hrtime(true)`
+     * is typed int|false even in its single-value form, and every deadline
+     * arithmetic in this class needs a plain int (false would silence the
+     * latches and timeout loops with a TypeError deep inside them).
+     */
+    private static function monotonicNs(): int
+    {
+        $nanoseconds = hrtime(true);
+
+        return is_int($nanoseconds)
+            ? $nanoseconds
+            : (int) (microtime(true) * self::NANOSECONDS_PER_SECOND);
+    }
+
+    /**
+     * Parse a provider-supplied timestamp as a UTC-anchored epoch.
+     *
+     * Mirrors the phlix-shared `QuotaExceeded::normaliseResetTime()` law:
+     * naive values (`2026-11-22 12:00:00`) are anchored to UTC, never to the
+     * host default timezone, while a value carrying its own zone (`Z`,
+     * `+05:30`, `GMT`) keeps its embedded zone. Unparsable junk yields null
+     * — no window latches — rather than a stray epoch. (finding 006)
+     */
+    private static function parseUtcTimestamp(string $value): ?int
+    {
+        try {
+            return (new DateTimeImmutable($value, new DateTimeZone('UTC')))->getTimestamp();
+        } catch (Throwable) {
+            return null;
+        }
+    }
+
+    /**
+     * Arm the rate-limit hold: wall horizon (labels logs/refusals) and the
+     * matching monotonic deadline (what the guards count) are written
+     * together, so a wall-clock step between latching and guarding can
+     * neither open the window early nor keep it shut past its horizon.
+     * $until-$now is bounded by {@see clampLatchHorizon()} before this runs,
+     * so the nanosecond scaling cannot overflow.
+     */
+    private function latchRateWindow(int $until, int $now): void
+    {
+        $this->rateLimitedUntil = $until;
+        $this->rateDeadlineNs = self::monotonicNs() + ($until - $now) * self::NANOSECONDS_PER_SECOND;
+    }
+
+    /**
+     * Arm the quota hold; same lockstep contract as
+     * {@see latchRateWindow()}.
+     */
+    private function latchQuotaWindow(int $until, int $now): void
+    {
+        $this->quotaBlockedUntil = $until;
+        $this->quotaDeadlineNs = self::monotonicNs() + ($until - $now) * self::NANOSECONDS_PER_SECOND;
+    }
+
+    /**
+     * Disarm the rate-limit hold (both representations).
+     *
+     * @return void
+     */
+    private function clearRateWindow(): void
+    {
+        $this->rateLimitedUntil = null;
+        $this->rateDeadlineNs = null;
+    }
+
+    /**
+     * Disarm the quota hold (both representations).
+     *
+     * @return void
+     */
+    private function clearQuotaWindow(): void
+    {
+        $this->quotaBlockedUntil = null;
+        $this->quotaDeadlineNs = null;
+    }
+
+    /**
      * Remember an exhausted download window (`remaining: 0` with a concrete
      * future `reset_time_utc`) so the caller's file loop cannot storm the
      * quota-consuming step-1 POST inside a window the API already declared
@@ -2328,12 +2462,16 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         }
 
         $now = time();
-        $until = strtotime($resetUtc);
-        if ($until === false || $until <= $now) {
+        // `reset_time_utc` is a UTC value even when zone-less (finding 006):
+        // bare strtotime() anchored it to the host timezone and skewed the
+        // latch by the host offset.
+        $until = self::parseUtcTimestamp($resetUtc);
+        if ($until === null || $until <= $now) {
             return;
         }
 
-        $this->quotaBlockedUntil = $this->clampLatchHorizon($until, $now, 'download-quota', $resetUtc);
+        $blockedUntil = $this->clampLatchHorizon($until, $now, 'download-quota', $resetUtc);
+        $this->latchQuotaWindow($blockedUntil, $now);
         $this->quotaResetTimeUtc = self::apiFieldExcerpt($resetUtc);
         $this->quotaResetTime = self::apiFieldExcerpt($data['reset_time'] ?? null);
         $this->quotaMessage = self::withoutTrailingPeriod(
@@ -2341,7 +2479,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         ) ?? 'OpenSubtitles download quota exhausted';
 
         $this->logger->warning(
-            'OpenSubtitles download quota exhausted until ' . gmdate('c', $this->quotaBlockedUntil)
+            'OpenSubtitles download quota exhausted until ' . gmdate('c', $blockedUntil)
                 . " (API reset_time_utc '" . (string) $this->quotaResetTimeUtc
                 . "'); further downloads refused locally until then",
         );
@@ -2355,18 +2493,21 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      */
     private function guardSearchNotDeferred(): void
     {
-        if ($this->rateLimitedUntil === null) {
+        $until = $this->rateLimitedUntil;
+        $deadlineNs = $this->rateDeadlineNs;
+
+        if ($until === null || $deadlineNs === null) {
             return;
         }
 
-        if ($this->rateLimitedUntil > time()) {
+        if (self::monotonicNs() < $deadlineNs) {
             throw new OpenSubtitlesException(
                 'Search deferred: OpenSubtitles rate-limited window active until '
-                    . gmdate('c', $this->rateLimitedUntil),
+                    . gmdate('c', $until),
             );
         }
 
-        $this->rateLimitedUntil = null;
+        $this->clearRateWindow();
     }
 
     /**
@@ -2381,25 +2522,31 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      */
     private function guardDownloadNotDeferred(): void
     {
-        if ($this->rateLimitedUntil !== null) {
-            if ($this->rateLimitedUntil > time()) {
+        $rateUntil = $this->rateLimitedUntil;
+        $rateDeadlineNs = $this->rateDeadlineNs;
+
+        if ($rateUntil !== null && $rateDeadlineNs !== null) {
+            if (self::monotonicNs() < $rateDeadlineNs) {
                 throw new OpenSubtitlesException(
                     'Download deferred: OpenSubtitles rate-limited window active until '
-                        . gmdate('c', $this->rateLimitedUntil),
+                        . gmdate('c', $rateUntil),
                 );
             }
 
-            $this->rateLimitedUntil = null;
+            $this->clearRateWindow();
         }
 
-        if ($this->quotaBlockedUntil === null) {
+        $quotaUntil = $this->quotaBlockedUntil;
+        $quotaDeadlineNs = $this->quotaDeadlineNs;
+
+        if ($quotaUntil === null || $quotaDeadlineNs === null) {
             return;
         }
 
-        if ($this->quotaBlockedUntil > time()) {
+        if (self::monotonicNs() < $quotaDeadlineNs) {
             $this->logger->warning(
                 'OpenSubtitles download refused locally: quota exhausted until '
-                    . gmdate('c', $this->quotaBlockedUntil),
+                    . gmdate('c', $quotaUntil),
             );
 
             throw new OpenSubtitlesQuotaExceededException(
@@ -2410,7 +2557,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             );
         }
 
-        $this->quotaBlockedUntil = null;
+        $this->clearQuotaWindow();
     }
 
     /**

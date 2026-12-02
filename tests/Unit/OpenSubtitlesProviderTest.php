@@ -11,6 +11,8 @@ declare(strict_types=1);
 
 namespace Phlix\PluginOpenSubtitles\Tests;
 
+use DateTimeImmutable;
+use DateTimeZone;
 use Phlix\PluginOpenSubtitles\OpenSubtitlesException;
 use Phlix\PluginOpenSubtitles\OpenSubtitlesProvider;
 use Phlix\PluginOpenSubtitles\OpenSubtitlesQuotaExceededException;
@@ -1082,7 +1084,10 @@ final class OpenSubtitlesProviderTest extends TestCase
         $this->assertCount(1, $history);
 
         // The clamp lapses: the next call re-dials for an honest answer.
+        // Expire BOTH representations of the hold (the guards count the
+        // monotonic deadline; the wall value is the display record).
         $this->setPrivateProperty($provider, 'rateLimitedUntil', time() - 1);
+        $this->setPrivateProperty($provider, 'rateDeadlineNs', 1);
 
         try {
             $provider->downloadRaw(3);
@@ -1159,7 +1164,10 @@ final class OpenSubtitlesProviderTest extends TestCase
         }
         $this->assertCount(1, $history);
 
+        // Expire both representations of the hold (see the rate-window note:
+        // the guards count the monotonic deadline).
         $this->setPrivateProperty($provider, 'quotaBlockedUntil', time() - 1);
+        $this->setPrivateProperty($provider, 'quotaDeadlineNs', 1);
 
         try {
             $provider->downloadRaw(3);
@@ -1168,6 +1176,89 @@ final class OpenSubtitlesProviderTest extends TestCase
             $this->assertStringNotContainsString('not retried locally', $e->getMessage());
         }
         $this->assertCount(2, $history, 'after the clamp the quota latch must re-dial for an honest answer');
+    }
+
+    /**
+     * Findings 006/022 (S-opensub-05): zone-less `reset_time_utc` and
+     * `Retry-After` values must anchor to UTC — the phlix-shared
+     * QuotaExceeded::normaliseResetTime() law — never the host's default
+     * timezone. The old bare strtotime() skewed both latches by the host
+     * offset (five hours on an America/New_York box). Running the same
+     * naive-window scenario under two host zones and demanding the IDENTICAL
+     * epoch in both pins the anchoring; the monotonic deadline asserts cover
+     * the guards' clock of record.
+     */
+    public function test_zoneless_windows_anchor_to_utc_not_the_host_timezone(): void
+    {
+        $originalTimezone = date_default_timezone_get();
+
+        // Naive (zone-less) string one hour ahead, formatted in UTC so the
+        // correct reading is exactly 'now + 3600' as a UTC instant.
+        $reset = gmdate('Y-m-d H:i:s', time() + 3600);
+        $expectedEpoch = (new DateTimeImmutable($reset, new DateTimeZone('UTC')))->getTimestamp();
+        $this->assertGreaterThan(time(), $expectedEpoch, 'sanity: the naive window must be in the future');
+
+        $quotaBody = (string) json_encode([
+            'remaining' => 0,
+            'reset_time_utc' => $reset,
+            'message' => 'You have downloaded your allowed 20 subtitles for 24h.',
+        ]);
+
+        try {
+            foreach (['America/New_York', 'UTC'] as $timezone) {
+                date_default_timezone_set($timezone);
+
+                $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+                $history = [];
+                $this->installFakeTransport($provider, [
+                    self::response(200, $quotaBody),
+                    self::response(429, '{"message":"slow down"}', ['Retry-After' => $reset]),
+                ], $history);
+                $provider->onEnable($this->containerFor($this->levelRecorder()));
+
+                try {
+                    $provider->downloadRaw(1);
+                    $this->fail("Expected the quota answer under a {$timezone} host default.");
+                } catch (OpenSubtitlesQuotaExceededException) {
+                }
+
+                $this->assertSame(
+                    $expectedEpoch,
+                    $this->privateProperty($provider, 'quotaBlockedUntil'),
+                    "a zone-less reset_time_utc must latch at the UTC epoch under a {$timezone} host default"
+                );
+                $quotaDeadlineNs = $this->privateProperty($provider, 'quotaDeadlineNs');
+                $this->assertIsInt($quotaDeadlineNs);
+                $this->assertGreaterThan(
+                    hrtime(true),
+                    $quotaDeadlineNs,
+                    'the quota guard deadline must be armed on the monotonic clock'
+                );
+
+                try {
+                    $provider->searchByImdbIdRaw('tt1');
+                    $this->fail("Expected the 429 to surface under a {$timezone} host default.");
+                } catch (OpenSubtitlesException) {
+                }
+
+                $this->assertSame(
+                    $expectedEpoch,
+                    $this->privateProperty($provider, 'rateLimitedUntil'),
+                    "a zone-less Retry-After HTTP-date must latch at the UTC epoch under a {$timezone} host default"
+                );
+                $rateDeadlineNs = $this->privateProperty($provider, 'rateDeadlineNs');
+                $this->assertIsInt($rateDeadlineNs);
+                $this->assertGreaterThan(
+                    hrtime(true),
+                    $rateDeadlineNs,
+                    'the rate guard deadline must be armed on the monotonic clock'
+                );
+
+                $this->assertCount(2, $history, 'each leg must dial exactly once');
+            }
+        } finally {
+            date_default_timezone_set($originalTimezone);
+        }
     }
 
     public function test_quota_4xx_message_is_excerpted_at_log_and_throw_but_classified_raw(): void
