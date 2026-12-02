@@ -278,6 +278,23 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     private const TOKEN_EXPIRY_SAFETY_SEC = 60;
 
     /**
+     * Cap on how many consecutive business calls ONE run of the transient
+     * login-backoff ladder may skip before dialling again (finding 030).
+     * The first consecutive failure never skips (the very next call must
+     * still get its retry — pinned by the suite); the skip window grows by
+     * one call per further strike and stops growing here.
+     */
+    private const LOGIN_BACKOFF_MAX_SKIPS = 8;
+
+    /**
+     * Absolute length cap for an upstream-advertised session token
+     * ({@see sessionTokenIsWellFormed()}). Real Bearer/JWT tokens fit far
+     * below this; the charset rule is the actual containment, the cap a
+     * secondary belt against absurd payloads (finding 009).
+     */
+    private const MAX_SESSION_TOKEN_LEN = 2048;
+
+    /**
      * Longest local refusal ONE provider-supplied window may buy: both the
      * 429 `Retry-After` latch ({@see rememberRateWindow()}) and the exhausted
      * quota latch ({@see rememberQuotaWindow()}) are clamped to this horizon.
@@ -455,6 +472,20 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * wait for its outcome instead of firing a parallel second login.
      */
     private bool $loginInFlight = false;
+
+    /**
+     * Consecutive transient login failures driving the cooldown ladder in
+     * {@see noteTransientLoginFailure()} (finding 030). Cleared on login
+     * success, forced re-auth, session invalidation and enable-cycle resets.
+     */
+    private int $loginTransientStrikes = 0;
+
+    /**
+     * Remaining business calls that skip the login dial while the transient
+     * backoff is cooling down (finding 030); counted down inside
+     * {@see ensureConnected()} WITHOUT latching, so recovery is automatic.
+     */
+    private int $loginBackoffRemaining = 0;
 
     /**
      * Unix timestamp until which step-1 download POSTs are REFUSED LOCALLY
@@ -655,6 +686,8 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         $this->loginAttempted = false;
         $this->tokenDeadlineNs = null;
         $this->loginInFlight = false;
+        $this->loginTransientStrikes = 0;
+        $this->loginBackoffRemaining = 0;
         $this->quotaBlockedUntil = null;
         $this->quotaDeadlineNs = null;
         $this->rateLimitedUntil = null;
@@ -804,6 +837,11 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * breaking search/download. This is the deferred "connect" half of the
      * boot-safety split; it is never invoked from {@see onEnable()}.
      *
+     * A run of transient login failures arms a short cooldown ladder
+     * ({@see $loginBackoffRemaining}) so a degraded auth backend is not
+     * re-posted once per business call (finding 030); configuration-level
+     * refusals (half-set credentials, no credentials) never enter it.
+     *
      * @return void
      *
      * @since 0.4.0
@@ -825,7 +863,25 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             $this->invalidateSession();
         }
 
+        if ($this->loginBackoffRemaining > 0) {
+            // Transient-failure cooldown: skip this dial, keep the latch open
+            // so the ladder counts down to an automatic retry (finding 030).
+            $this->loginBackoffRemaining--;
+
+            return;
+        }
+
         $this->loginAttempted = true;
+
+        if (($this->username === null) !== ($this->password === null)) {
+            // Half-set credentials used to be silently anonymous forever.
+            // Disclose the misconfiguration once per enable cycle (the latch
+            // above keeps this from repeating) — finding 033.
+            $this->logger->warning(
+                'OpenSubtitles is configured with only one of username/password;'
+                . ' login cannot proceed, continuing anonymously until both are set'
+            );
+        }
 
         if ($this->username === null || $this->password === null) {
             return;
@@ -909,6 +965,9 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         $this->sessionToken = null;
         $this->tokenDeadlineNs = null;
         $this->loginAttempted = false;
+        // A forced refresh must not queue behind a transient-login cooldown.
+        $this->loginTransientStrikes = 0;
+        $this->loginBackoffRemaining = 0;
     }
 
     /**
@@ -1011,6 +1070,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             $response = $this->httpRequest('POST', 'login', ['Content-Type' => 'application/json'], $body);
         } catch (OpenSubtitlesException $e) {
             $this->loginAttempted = false;
+            $this->noteTransientLoginFailure();
             $this->logger->warning('OpenSubtitles login transport failed: ' . $e->getMessage());
 
             return;
@@ -1021,6 +1081,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         if ($status < 200 || $status >= 300) {
             if ($status === 429 || $status >= 500) {
                 $this->loginAttempted = false;
+                $this->noteTransientLoginFailure();
             }
 
             // A login 429 is the API declaring a rate window like any other:
@@ -1033,17 +1094,69 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         }
 
         $data = json_decode($response['body'], true);
+        $token = null;
         if (is_array($data) && isset($data['token']) && is_string($data['token'])) {
-            $this->sessionToken = $data['token'];
-            $this->tokenDeadlineNs = self::tokenDeadlineFrom($data['expires_in'] ?? null);
-            $this->logger->info('OpenSubtitles login successful');
-        } else {
-            $this->loginAttempted = false;
-            // The class contract is "a failure is logged and the provider stays
-            // anonymous" — a 2xx without a usable token was previously silent.
-            // Keep it non-throwing (login is optional by design) but loud.
-            $this->logger->warning('OpenSubtitles login response did not include a usable session token');
+            $token = $data['token'];
         }
+
+        if ($token !== null && self::sessionTokenIsWellFormed($token)) {
+            $this->sessionToken = $token;
+            $this->tokenDeadlineNs = self::tokenDeadlineFrom($data['expires_in'] ?? null);
+            $this->loginTransientStrikes = 0;
+            $this->loginBackoffRemaining = 0;
+            $this->logger->info('OpenSubtitles login successful');
+
+            return;
+        }
+
+        $this->loginAttempted = false;
+        $this->noteTransientLoginFailure();
+        if ($token !== null) {
+            // 2xx carried a token string that must never reach a header.
+            // Never echo the value — it is attacker-controlled upstream data.
+            $this->logger->warning(
+                'OpenSubtitles login response token rejected: outside the'
+                . ' printable-ASCII credential charset or beyond the length cap'
+            );
+
+            return;
+        }
+
+        // The class contract is "a failure is logged and the provider stays
+        // anonymous" — a 2xx without a usable token was previously silent.
+        // Keep it non-throwing (login is optional by design) but loud.
+        $this->logger->warning('OpenSubtitles login response did not include a usable session token');
+    }
+
+    /**
+     * A session token is copied VERBATIM into the `Authorization` header of
+     * every later call, and the HTTP stack trims only leading/trailing
+     * spaces — an upstream (or MITM) advertising a token containing CR, LF,
+     * NUL, DEL or other non-printables could inject headers toward
+     * api.opensubtitles.com (finding 009). Accept only printable ASCII
+     * (%x21-%x7E: no space, no control character, no DEL) within the cap.
+     */
+    private static function sessionTokenIsWellFormed(string $token): bool
+    {
+        return strlen($token) <= self::MAX_SESSION_TOKEN_LEN
+            && preg_match('/^[\x21-\x7E]+$/', $token) === 1;
+    }
+
+    /**
+     * Record one transient login failure and arm the cooldown (finding 030).
+     * Strike 1 skips nothing (the next call must retry — suite-pinned), the
+     * Nth strike skips the next N-1 connect attempts, capped at
+     * {@see LOGIN_BACKOFF_MAX_SKIPS}. Confirmed rejections (4xx) and local
+     * configuration refusals never strike: they latch or stay silent by
+     * their own laws.
+     */
+    private function noteTransientLoginFailure(): void
+    {
+        if ($this->loginTransientStrikes < self::LOGIN_BACKOFF_MAX_SKIPS + 1) {
+            $this->loginTransientStrikes++;
+        }
+
+        $this->loginBackoffRemaining = $this->loginTransientStrikes - 1;
     }
 
     // ---------------------------------------------------------------------
