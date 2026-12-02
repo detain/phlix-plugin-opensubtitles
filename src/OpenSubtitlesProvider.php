@@ -238,6 +238,12 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * is never fully buffered by the plugin (the vendored workerman client
      * itself has no size option; the throw rides its error path and closes
      * the connection).
+     *
+     * Worst case DURING a legal-but-large transfer the process holds about
+     * 2x the cap for that one download: the vendored client buffers the
+     * body while the wait state carries the copy the success callback reads
+     * out of it (finding 031). Realistic payloads sit an order of magnitude
+     * below the cap, so the doubled tail stays bounded and rare.
      */
     private const MAX_RESPONSE_BYTES = 10_485_760;
 
@@ -2254,12 +2260,18 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * yields (`usleep`) to the event loop until the response arrives or the
      * timeout elapses — a real-time bound measured on the monotonic clock in
      * {@see WAIT_NAP_USEC} millisecond naps. A closure `$transport` seam
-     * short-circuits this for tests.
+     * short-circuits this for tests, and {@see $requestWaitBoundOverride}
+     * bounds the real wait's deadline so the timeout arm stays pinnable
+     * inside a unit suite (finding 013).
      *
      * Returns the status code and body for EVERY HTTP response (including 4xx /
      * 5xx) rather than throwing on error status — callers inspect the status.
      * Only genuine transport failures (connection/timeout) and over-cap
-     * response bodies throw; see {@see MAX_RESPONSE_BYTES}.
+     * response bodies throw; see {@see MAX_RESPONSE_BYTES}. A throw that
+     * escapes the dial itself synchronously — psr7 rejecting a malformed
+     * response-supplied URL, e.g. — is converted into the same declared
+     * class with the same message shape, never left to escape it
+     * (finding 037).
      *
      * Redirects are refused outright: the options pin `allow_redirects.max`
      * to 0, so the vendored client hands any 3xx straight back here instead
@@ -2297,6 +2309,13 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
 
         $state = ['status' => 0, 'body' => '', 'headers' => [], 'error' => null, 'done' => false];
 
+        // Set the moment the cooperative wait gives up below; captured by
+        // reference into the success callback so a response that lands AFTER
+        // the abandonment still feeds its declarations to the latches
+        // instead of writing into a state nobody reads (finding 026).
+        /** @var bool $waiterAbandoned */
+        $waiterAbandoned = false;
+
         // Running total of streamed response bytes (the client emits each
         // body chunk through `progress` before writing it to its buffer).
         $receivedBytes = 0;
@@ -2321,13 +2340,27 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
                     throw new OpenSubtitlesException(self::responseCapExceededMessage());
                 }
             },
-            'success' => function (Response $response) use (&$state): void {
+            'success' => function (Response $response) use (&$state, &$waiterAbandoned): void {
                 $state['status'] = $response->getStatusCode();
                 $state['body'] = $response->getBody()->getContents();
                 // PSR-7 shape: array<string, list<string>>. The 429 Retry-After
                 // and future header consumers read it through headerValue().
                 $state['headers'] = $response->getHeaders();
                 $state['done'] = true;
+
+                if ($waiterAbandoned) {
+                    // The caller already saw the local timeout; this late
+                    // landing's 429 Retry-After / quota declarations are
+                    // still real upstream information and must not be
+                    // silently dropped (finding 026).
+                    /** @var array<string, list<string>> $lateHeaders */
+                    $lateHeaders = $state['headers'];
+                    $this->feedLatchesAfterAbandonment([
+                        'status' => $state['status'],
+                        'body' => $state['body'],
+                        'headers' => $lateHeaders,
+                    ]);
+                }
             },
             'error' => function (Throwable $error) use (&$state): void {
                 $state['error'] = $error;
@@ -2345,18 +2378,50 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         // Mark the host in flight for the dial and the whole cooperative
         // wait: other coroutines may churn the client map meanwhile, and the
         // LRU bound must never evict (and close) the client this request is
-        // riding. Nothing between httpClientFor() and this line yields.
+        // riding. Nothing between httpClientFor() and this line yields. The
+        // marker bounds the WAIT, not the wire (finding 024): the finally
+        // below releases it when the local deadline expires even though the
+        // abandoned request may still hold a socket until the pool's own
+        // timeout timer reaps it ({@see closeHttpClient()}); a landing on
+        // that late socket still feeds the latches (finding 026), so the
+        // law pinned here is "never evict a host whose wait is unsettled",
+        // not "never evict a host with a socket open".
         $this->httpClientsInFlight[$host] = ($this->httpClientsInFlight[$host] ?? 0) + 1;
 
         try {
-            $client->request($url, $options);
+            try {
+                $client->request($url, $options);
+            } catch (OpenSubtitlesException $syncThrow) {
+                // Already the declared failure shape — keep its identity
+                // (a caller-double may surface the progress guard's cap
+                // throw synchronously).
+                throw $syncThrow;
+            } catch (Throwable $syncThrow) {
+                // A throw escaping the dial synchronously — psr7 Uri
+                // rejecting a malformed response-supplied URL, e.g. — must
+                // not breach the single declared class (finding 037):
+                // convert it with the message shape of the error-callback
+                // arm below, keeping the original in the chain.
+                throw new OpenSubtitlesException(
+                    'HTTP request failed: ' . $syncThrow->getMessage(),
+                    0,
+                    $syncThrow,
+                );
+            }
 
             // Cooperative wait — yields to the event loop (Swoole coroutine hooks
             // make usleep yield), allowing other tasks to proceed meanwhile.
             // One real-time deadline on the monotonic clock: scheduler latency
-            // stretches the naps, never the total bound (finding 022).
-            $deadlineNs = self::monotonicNs()
-                + (self::HTTP_TIMEOUT_SEC + 1) * self::NANOSECONDS_PER_SECOND;
+            // stretches the naps, never the total bound (finding 022). The
+            // (HTTP_TIMEOUT_SEC + 1)-second bound runs through the seam so
+            // the timeout arm stays pinnable without paying 31 wall seconds
+            // (finding 013, {@see $requestWaitBoundOverride}).
+            $boundOverride = self::$requestWaitBoundOverride;
+            $boundSeconds = $boundOverride instanceof \Closure
+                ? (int) $boundOverride()
+                : self::HTTP_TIMEOUT_SEC + 1;
+
+            $deadlineNs = self::monotonicNs() + $boundSeconds * self::NANOSECONDS_PER_SECOND;
             // Measured, not assumed (finding 005): the loop owns its own
             // nap tally and its own start stamp, so the fault report states
             // what THIS wait did — never inferred from a shared counter.
@@ -2392,6 +2457,13 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         }
 
         if (!$state['done']) {
+            // Arm the abandonment latch BEFORE throwing: the caller sees the
+            // timeout, but a callback that lands on this $state later must
+            // know the wait is over and route its declarations to the
+            // latches instead of writing into a state nobody reads
+            // (finding 026).
+            $waiterAbandoned = true;
+
             throw new OpenSubtitlesException('HTTP request timed out after ' . self::HTTP_TIMEOUT_SEC . 's');
         }
 
@@ -2407,6 +2479,40 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             'body' => $state['body'],
             'headers' => $responseHeaders,
         ]);
+    }
+
+    /**
+     * Feed the rate/quota latches from a response that landed AFTER the
+     * cooperative wait in {@see httpRequest()} abandoned the request
+     * (finding 026, on the release boundary documented by finding 024): the
+     * caller already saw the timeout, so the payload never reaches business
+     * logic — but a 429 Retry-After or an exhausted-quota declaration
+     * arriving here is real upstream information, and dropping it silently
+     * invites the next call to re-dial straight into the declared window.
+     *
+     * Both recorders self-gate (only a 429 with a parseable Retry-After, or
+     * a remaining=0 body with a future reset_time_utc, arms anything) and
+     * are idempotent, so re-feeding is harmless. The order mirrors the live
+     * feeders: quota first, then the rate window.
+     *
+     * @param array{status:int, body:string, headers:array<string, list<string>>} $response
+     *
+     * @return void
+     */
+    private function feedLatchesAfterAbandonment(array $response): void
+    {
+        $decoded = json_decode($response['body'], true);
+        /** @var array<string, mixed> $data */
+        $data = is_array($decoded) ? $decoded : [];
+
+        $this->rememberQuotaWindow($data);
+        $this->rememberRateWindow($response);
+
+        $this->logger->debug(
+            'OpenSubtitles response landed after the local wait abandoned the request;'
+                . ' its rate/quota declarations were fed to the latches',
+            ['status' => $response['status']],
+        );
     }
 
     /**
@@ -2726,6 +2832,19 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * through the instanceof narrowing at the deadline computation.
      */
     private static mixed $loginWaitBoundOverride = null;
+
+    /**
+     * Test seam bounding the cooperative wait in {@see self::httpRequest()}:
+     * a closure returning the bound in whole seconds; null keeps the
+     * production (HTTP_TIMEOUT_SEC + 1)-second cap. The real 31-second bound
+     * cannot be driven inside a unit suite, so the timeout arm and the
+     * post-abandonment latch feed (findings 013, 026) are pinned by
+     * injecting an expired bound through this seam. Same shape as
+     * {@see $loginWaitBoundOverride}: deliberately left untyped — the only
+     * writer is reflection, invisible to static analysis — and consumed
+     * through the instanceof narrowing at the deadline computation.
+     */
+    private static mixed $requestWaitBoundOverride = null;
 
     /**
      * Loud once-per-process fault report when a cooperative wait completed
@@ -3196,6 +3315,15 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     /**
      * Evict the least-recently-used cached host that has no request in
      * flight, closing its client's idle sockets ({@see closeHttpClient()}).
+     *
+     * "In flight" here means an unsettled cooperative WAIT, not an open
+     * socket: the marker armed in {@see httpRequest()} is released when the
+     * local deadline expires, so a request abandoned on timeout becomes
+     * evictable even while its socket may still live on the wire until the
+     * pool's own timeout timer reaps it (finding 024). That is deliberate —
+     * the abandoned landing feeds the latches defensively
+     * ({@see feedLatchesAfterAbandonment()}), so reclaiming a client nobody
+     * is waiting on any more is never a correctness hazard.
      *
      * @return bool False when every cached host is in flight (nothing evicted).
      *

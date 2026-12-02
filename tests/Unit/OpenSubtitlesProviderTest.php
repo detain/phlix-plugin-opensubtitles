@@ -4972,6 +4972,20 @@ final class OpenSubtitlesProviderTest extends TestCase
         return $cap;
     }
 
+    /**
+     * The response-body byte cap read off the class through the same
+     * reflection idiom as {@see self::httpClientHostCap()}, so the in-stream
+     * progress-guard pin can cross it precisely (finding 013).
+     */
+    private static function responseByteCap(): int
+    {
+        $cap = (new \ReflectionClassConstant(OpenSubtitlesProvider::class, 'MAX_RESPONSE_BYTES'))->getValue();
+        self::assertIsInt($cap);
+        self::assertGreaterThanOrEqual(1024, $cap, 'the cap must exceed any single realistic chunk');
+
+        return $cap;
+    }
+
     private static function dialHost(OpenSubtitlesProvider $provider, string $host): \Workerman\Http\Client
     {
         $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'httpClientFor');
@@ -5191,6 +5205,272 @@ final class OpenSubtitlesProviderTest extends TestCase
         } catch (OpenSubtitlesException) {
         }
         $this->assertSame([], self::inFlightLedger($provider), 'the ledger is released after a transport failure');
+    }
+
+    /**
+     * The in-stream byte guard handed to the client as the `progress`
+     * option (finding 031's law) had zero test refs on the real transport
+     * (finding 013): this pin drives the exact callback the wire received,
+     * crosses the cap one byte at a time, and proves the throw rides the
+     * error path into the declared failure. The wait bound is seam-expired
+     * as a fast-fail belt: if the guard were never handed, the search fails
+     * here in milliseconds instead of paying the production 31s.
+     */
+    public function test_progress_guard_crosses_the_cap_midstream_and_surfaces_the_failure(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $provider->onEnable($this->stubContainer());
+
+        $cap = self::responseByteCap();
+        $recorder = $this->installRecordingHttpClient($provider);
+
+        $handed = false;
+        $atCap = null;
+        $overCap = null;
+        $recorder->duringRequest = function (string $url) use ($recorder, $cap, &$handed, &$atCap, &$overCap): void {
+            $options = $recorder->dials[0]['options'];
+            $progress = $options['progress'] ?? null;
+            if (is_callable($progress)) {
+                $handed = true;
+                try {
+                    // Exactly AT the cap the guard stays silent — the law is
+                    // "exceeded", and assertWithinResponseCap's boundary
+                    // agrees.
+                    $progress(str_repeat('x', $cap));
+                } catch (\Throwable $thrown) {
+                    $atCap = $thrown;
+                }
+                try {
+                    $progress('x');
+                } catch (\Throwable $thrown) {
+                    $overCap = $thrown;
+                }
+            }
+
+            // Mirror the vendored routing: a throw from `progress` rides the
+            // error callback, which is how production surfaces the breach.
+            if ($overCap instanceof \Throwable) {
+                $onError = $options['error'] ?? null;
+                if (is_callable($onError)) {
+                    $onError($overCap);
+                }
+            }
+        };
+
+        // Queue NOTHING: the only delivery is the guard's own error routing.
+        $seam = new \ReflectionProperty(OpenSubtitlesProvider::class, 'requestWaitBoundOverride');
+        $seam->setAccessible(true);
+        $seam->setValue(null, static fn (): int => 0);
+
+        try {
+            try {
+                $provider->searchByImdbIdRaw('tt1234567');
+                $this->fail('an over-cap response must fail loud, never truncate');
+            } catch (OpenSubtitlesException $thrown) {
+                $this->assertStringContainsString(
+                    'HTTP request failed: HTTP response exceeded the 10 MiB cap',
+                    $thrown->getMessage(),
+                    'the breach surfaces through the error arm with the canonical cap message',
+                );
+            }
+        } finally {
+            $seam->setValue(null, null);
+        }
+
+        $this->assertTrue($handed, 'the cap guard must be handed to the client as the progress option');
+        $this->assertNull($atCap, 'at exactly the cap the guard must stay silent');
+        $this->assertInstanceOf(OpenSubtitlesException::class, $overCap);
+        $this->assertSame('HTTP response exceeded the 10 MiB cap', $overCap->getMessage());
+        $this->assertSame([], self::inFlightLedger($provider), 'the released ledger proves the wait settled');
+    }
+
+    /**
+     * The 30s wait deadline (finding 013's unpinned arm): driven through the
+     * $requestWaitBoundOverride seam with an expired bound and nothing ever
+     * delivered, the search must fail loud as the declared class naming the
+     * production bound, and the finally must release the in-flight marker —
+     * the boundary finding 024 documents (the marker bounds the WAIT, never
+     * the wire) is pinned here as the released ledger.
+     */
+    public function test_wait_deadline_expiry_surfaces_timeout_and_releases_the_in_flight_marker(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $provider->onEnable($this->stubContainer());
+        $recorder = $this->installRecordingHttpClient($provider);
+
+        $seam = new \ReflectionProperty(OpenSubtitlesProvider::class, 'requestWaitBoundOverride');
+        $seam->setAccessible(true);
+        $seam->setValue(null, static fn (): int => 0);
+
+        try {
+            try {
+                $provider->searchByImdbIdRaw('tt1234567');
+                $this->fail('an unanswered wait must time out');
+            } catch (OpenSubtitlesException $thrown) {
+                $this->assertStringContainsString(
+                    'HTTP request timed out after 30s',
+                    $thrown->getMessage(),
+                    'the timeout arm surfaces the production HTTP_TIMEOUT_SEC bound',
+                );
+            }
+
+            $this->assertSame(
+                [],
+                self::inFlightLedger($provider),
+                'the timeout releases the in-flight marker (finding 024: the marker bounds the wait, not the wire)',
+            );
+            $this->assertCount(1, $recorder->dials, 'an abandoned request dials exactly once');
+        } finally {
+            $seam->setValue(null, null);
+        }
+    }
+
+    /**
+     * A 429 with Retry-After that lands AFTER the local wait abandoned the
+     * request must still arm the rate latch (finding 026): the caller saw
+     * the timeout, but the next search must be refused locally without a
+     * second dial into the declared window. This pins the success
+     * callback's abandonment arm — the captured closures still write into
+     * the live wait state — and the quota-first feed order.
+     */
+    public function test_late_429_after_timeout_feeds_the_rate_latch_and_defers_the_next_search(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $provider->onEnable($this->stubContainer());
+        $recorder = $this->installRecordingHttpClient($provider);
+
+        $seam = new \ReflectionProperty(OpenSubtitlesProvider::class, 'requestWaitBoundOverride');
+        $seam->setAccessible(true);
+        $seam->setValue(null, static fn (): int => 0);
+
+        try {
+            try {
+                $provider->searchByImdbIdRaw('tt1234567');
+                $this->fail('an unanswered wait must time out');
+            } catch (OpenSubtitlesException $thrown) {
+                $this->assertStringContainsString('timed out', $thrown->getMessage());
+            }
+
+            // The response lands one event-loop beat late — the shape the
+            // vendored client produces when its own timer delivers after
+            // our local deadline expired.
+            $onSuccess = $recorder->dials[0]['options']['success'] ?? null;
+            if (!is_callable($onSuccess)) {
+                $this->fail('the success callback must be handed to the client');
+            }
+            $onSuccess(new \Workerman\Http\Response(
+                429,
+                ['Retry-After' => '120'],
+                '{"message":"Too Many Requests"}',
+            ));
+
+            $until = $this->privateProperty($provider, 'rateLimitedUntil');
+            $this->assertIsInt($until, 'the late 429 must arm the rate latch');
+            $this->assertGreaterThan(time(), $until);
+
+            try {
+                $provider->searchByImdbIdRaw('tt7654321');
+                $this->fail('the armed rate window must defer the next search locally');
+            } catch (OpenSubtitlesException $deferred) {
+                $this->assertStringContainsString(
+                    'Search deferred: OpenSubtitles rate-limited window active',
+                    $deferred->getMessage(),
+                );
+            }
+
+            $this->assertCount(1, $recorder->dials, 'a deferred search never re-dials');
+        } finally {
+            $seam->setValue(null, null);
+        }
+    }
+
+    /**
+     * The quota twin of the late-429 pin: a step-1 answer declaring
+     * remaining=0 with a future reset_time_utc that lands after the wait
+     * abandonment still latches the quota window (finding 026) — and a
+     * plain 200 never touches the rate latch.
+     */
+    public function test_late_quota_answer_after_timeout_feeds_the_quota_latch(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $provider->onEnable($this->stubContainer());
+        $recorder = $this->installRecordingHttpClient($provider);
+
+        $seam = new \ReflectionProperty(OpenSubtitlesProvider::class, 'requestWaitBoundOverride');
+        $seam->setAccessible(true);
+        $seam->setValue(null, static fn (): int => 0);
+
+        try {
+            try {
+                $provider->searchByImdbIdRaw('tt1234567');
+                $this->fail('an unanswered wait must time out');
+            } catch (OpenSubtitlesException $thrown) {
+                $this->assertStringContainsString('timed out', $thrown->getMessage());
+            }
+
+            $onSuccess = $recorder->dials[0]['options']['success'] ?? null;
+            if (!is_callable($onSuccess)) {
+                $this->fail('the success callback must be handed to the client');
+            }
+            $onSuccess(new \Workerman\Http\Response(
+                200,
+                [],
+                (string) json_encode([
+                    'remaining' => 0,
+                    'reset_time_utc' => gmdate('Y-m-d\TH:i:s\Z', time() + 3600),
+                ]),
+            ));
+
+            $quotaUntil = $this->privateProperty($provider, 'quotaBlockedUntil');
+            $this->assertIsInt($quotaUntil, 'the late exhausted-quota answer must latch');
+            $this->assertGreaterThan(time(), $quotaUntil);
+            $this->assertNull(
+                $this->privateProperty($provider, 'rateLimitedUntil'),
+                'a 200 landing late arms no rate window — the recorders self-gate',
+            );
+        } finally {
+            $seam->setValue(null, null);
+        }
+    }
+
+    /**
+     * A throw escaping the dial synchronously — the psr7 Uri parser
+     * rejecting a malformed response-supplied URL is the indicted shape —
+     * must be converted into the single declared class (finding 037): the
+     * message carries the error-callback arm's shape, the original survives
+     * the full previous chain, and the in-flight marker still rides the
+     * finally release.
+     */
+    public function test_synchronous_dial_throw_is_converted_into_the_declared_class(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $provider->onEnable($this->stubContainer());
+
+        $recorder = $this->installRecordingHttpClient($provider);
+        $recorder->syncThrow = new \InvalidArgumentException('Invalid URI: missing scheme.');
+
+        try {
+            $provider->searchByImdbIdRaw('tt1234567');
+            $this->fail('a synchronous dial failure must surface as OpenSubtitlesException, never raw');
+        } catch (OpenSubtitlesException $thrown) {
+            $this->assertStringContainsString(
+                'HTTP request failed: Invalid URI: missing scheme.',
+                $thrown->getMessage(),
+                'the conversion uses the error-callback arm\'s message shape',
+            );
+
+            $inner = $thrown->getPrevious();
+            if (!$inner instanceof OpenSubtitlesException) {
+                $this->fail('the search layer must wrap the converted exception, found: ' . get_debug_type($inner));
+            }
+            $original = $inner->getPrevious();
+            if (!$original instanceof \InvalidArgumentException) {
+                $this->fail('the conversion keeps the original under previous, found: ' . get_debug_type($original));
+            }
+            $this->assertSame('Invalid URI: missing scheme.', $original->getMessage());
+        }
+
+        $this->assertSame([], self::inFlightLedger($provider), 'the synchronous throw still releases the marker');
     }
 
     /**
@@ -6916,6 +7196,14 @@ final class RecordingHttpClient extends \Workerman\Http\Client
      */
     public ?\Closure $duringRequest = null;
 
+    /**
+     * Optional throw fired synchronously from request() the moment the dial
+     * is recorded and before any callback runs — stands in for the vendored
+     * client's synchronous failure paths, chiefly psr7 Uri rejecting a
+     * malformed response-supplied URL (finding 037).
+     */
+    public ?\Throwable $syncThrow = null;
+
     public function __construct()
     {
         // Intentionally empty: no pool, no event loop (parent skipped).
@@ -6927,6 +7215,10 @@ final class RecordingHttpClient extends \Workerman\Http\Client
     public function request(string $url, array $options = []): mixed
     {
         $this->dials[] = ['url' => $url, 'options' => $options];
+
+        if ($this->syncThrow !== null) {
+            throw $this->syncThrow;
+        }
 
         if ($this->duringRequest !== null) {
             ($this->duringRequest)($url);
