@@ -1,0 +1,9 @@
+parameters:
+    # S-opensub-11 (finding 016): level 9 across src AND tests — the first-ever
+    # gate over the suite. No baseline file, no ignore list, no narrowing to
+    # src: every conviction was fixed in the test code itself (named doubles +
+    # reflection boundary parsers), so new type errors can never hide.
+    level: 9
+    paths:
+        - src
+        - tests

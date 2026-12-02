@@ -1128,7 +1128,7 @@ final class OpenSubtitlesProviderTest extends TestCase
     // ---------------------------------------------------------------------
 
     /**
-     * @return list<array{0:string, 1:string}>
+     * @return array<string, array{0:string, 1:string}>
      */
     public static function hostileRetryAfterProvider(): array
     {
@@ -1391,7 +1391,7 @@ final class OpenSubtitlesProviderTest extends TestCase
     }
 
     /**
-     * @return list<array{0:string}>
+     * @return array<string, array{0:string}>
      */
     public static function relativeResetTokenProvider(): array
     {
@@ -1644,33 +1644,10 @@ final class OpenSubtitlesProviderTest extends TestCase
         (new \ReflectionProperty(OpenSubtitlesProvider::class, $name))->setValue($provider, $value);
     }
 
-    /**
-     * A PSR-3 logger that records every (level, message) pair.
-     *
-     * @return \Psr\Log\AbstractLogger&object{records: list<array{0:string, 1:string}>}
-     */
-    private function levelRecorder(): \Psr\Log\AbstractLogger
+    /** A PSR-3 logger that records every (level, message) pair. */
+    private function levelRecorder(): LevelRecordingLogger
     {
-        return new class extends \Psr\Log\AbstractLogger {
-            /** @var list<array{0:string, 1:string}> */
-            public array $records = [];
-
-            public function log($level, \Stringable|string $message, array $context = []): void
-            {
-                $this->records[] = [(string) $level, (string) $message];
-            }
-
-            public function has(string $level, string $needle): bool
-            {
-                foreach ($this->records as [$recordLevel, $line]) {
-                    if ($recordLevel === $level && str_contains($line, $needle)) {
-                        return true;
-                    }
-                }
-
-                return false;
-            }
-        };
+        return new LevelRecordingLogger();
     }
 
     public function test_header_value_reads_lists_and_scalars_case_insensitively(): void
@@ -1794,20 +1771,20 @@ final class OpenSubtitlesProviderTest extends TestCase
         $poolOptions = static function (\Workerman\Http\Client $client): array {
             $poolProp = new \ReflectionProperty(\Workerman\Http\Client::class, '_connectionPool');
             $poolProp->setAccessible(true);
-            $pool = $poolProp->getValue($client);
+            $pool = self::objectOf($poolProp->getValue($client), 'client connection pool');
             $optionsProp = new \ReflectionProperty($pool, 'options');
             $optionsProp->setAccessible(true);
 
-            /** @var array<string, mixed> */
-            return $optionsProp->getValue($pool);
+
+            return self::hashOf($optionsProp->getValue($pool), 'pool options');
         };
 
-        $apiCtx = $poolOptions($apiClient)['context']['ssl'] ?? [];
-        $linkCtx = $poolOptions($linkClient)['context']['ssl'] ?? [];
+        $apiCtx = self::hashOf(self::hashOf($poolOptions($apiClient)['context'] ?? [], 'api pool context')['ssl'] ?? [], 'api ssl context');
+        $linkCtx = self::hashOf(self::hashOf($poolOptions($linkClient)['context'] ?? [], 'link pool context')['ssl'] ?? [], 'link ssl context');
 
-        $this->assertTrue($apiCtx['verify_peer'] ?? false, 'API-host client must verify peer');
+        $this->assertTrue(self::boolOf($apiCtx['verify_peer'] ?? false, 'api verify_peer'), 'API-host client must verify peer');
         $this->assertSame('api.opensubtitles.com', $apiCtx['peer_name'] ?? null);
-        $this->assertTrue($linkCtx['verify_peer'] ?? false, 'link-host client must verify peer');
+        $this->assertTrue(self::boolOf($linkCtx['verify_peer'] ?? false, 'link verify_peer'), 'link-host client must verify peer');
         $this->assertSame('dl.opensubtitles.org', $linkCtx['peer_name'] ?? null, 'each host pins its own identity');
 
         // Same host → same cached client; different host → distinct client.
@@ -2185,7 +2162,7 @@ final class OpenSubtitlesProviderTest extends TestCase
 
             $this->assertSame('0000000000020000', OpenSubtitlesProvider::computeMovieHash($file));
 
-            $entry = $memo->getValue(null)[$file] ?? null;
+            $entry = self::hashOf($memo->getValue(null), 'movieHashMemo')[$file] ?? null;
             $this->assertIsArray($entry, 'the miss must leave a memo entry for the path');
             $this->assertSame(131072, $entry['size']);
             $this->assertSame('0000000000020000', $entry['hash']);
@@ -2198,7 +2175,7 @@ final class OpenSubtitlesProviderTest extends TestCase
             $this->assertSame(1, file_put_contents($file, "\0", FILE_APPEND));
             $this->assertSame('0000000000020001', OpenSubtitlesProvider::computeMovieHash($file));
 
-            $entry = $memo->getValue(null)[$file] ?? null;
+            $entry = self::hashOf($memo->getValue(null), 'movieHashMemo')[$file] ?? null;
             $this->assertIsArray($entry, 'the recompute must refresh the memo entry');
             $this->assertSame(131073, $entry['size']);
         } finally {
@@ -2350,6 +2327,8 @@ final class OpenSubtitlesProviderTest extends TestCase
      * id that would sail past downloadRaw()'s sign check and spend quota on a
      * file the candidate never named. The contract entry must refuse any
      * download id that is not an exact, in-range integer spelling.
+     *
+     * @param non-empty-string $downloadId
      */
     #[DataProvider('outOfRangeDownloadIdProvider')]
     public function test_download_refuses_out_of_range_or_malformed_download_id_without_dialing(string $downloadId): void
@@ -2372,7 +2351,7 @@ final class OpenSubtitlesProviderTest extends TestCase
         $this->assertSame([], $history, 'the refusal must not consume the wire');
     }
 
-    /** @return array<string, array{0: string}> */
+    /** @return array<string, array{0: non-empty-string}> */
     public static function outOfRangeDownloadIdProvider(): array
     {
         return [
@@ -3879,7 +3858,7 @@ final class OpenSubtitlesProviderTest extends TestCase
             $provider->download(self::candidate('998877', 'en', 'srt', 'rel'));
             $this->fail('Expected OpenSubtitlesException.');
         } catch (OpenSubtitlesException $e) {
-            $this->assertNotInstanceOf(QuotaExceeded::class, $e);
+            $this->assertNotInstanceOf(OpenSubtitlesQuotaExceededException::class, $e);
         }
     }
 
@@ -3922,6 +3901,10 @@ final class OpenSubtitlesProviderTest extends TestCase
 
     /**
      * Build a SubtitleCandidate for download() tests.
+     *
+     * @param non-empty-string $downloadId
+     * @param non-empty-string $language
+     * @param non-empty-string $format
      */
     private static function candidate(
         string $downloadId,
@@ -4238,7 +4221,7 @@ final class OpenSubtitlesProviderTest extends TestCase
         $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'parseFilename');
         $method->setAccessible(true);
 
-        $result = $method->invoke($provider, 'Movie.Name.2019.tt1234567.BRRip.srt');
+        $result = self::hashOf($method->invoke($provider, 'Movie.Name.2019.tt1234567.BRRip.srt'), 'parseFilename result');
 
         $this->assertSame('tt1234567', $result['imdb_id']);
     }
@@ -4262,7 +4245,7 @@ final class OpenSubtitlesProviderTest extends TestCase
         $method->setAccessible(true);
 
         // "some random filename" has no embedded IMDb id
-        $result = $method->invoke($provider, 'some random filename');
+        $result = self::hashOf($method->invoke($provider, 'some random filename'), 'parseFilename result');
 
         $this->assertNull($result['imdb_id']);
     }
@@ -4299,6 +4282,7 @@ final class OpenSubtitlesProviderTest extends TestCase
         $this->assertSame('de', $results[1]['language'], 'surrounding whitespace is trimmed');
     }
 
+    /** @param list<string> $languages */
     #[DataProvider('languageFilterProvider')]
     public function test_language_filter(array $languages, ?string $expected): void
     {
@@ -4335,9 +4319,14 @@ final class OpenSubtitlesProviderTest extends TestCase
         $method->setAccessible(true);
 
         $this->assertSame('pb', $method->invoke(null, ['pt-BR']));
-        $this->assertStringNotContainsString('pt-BR', (string) $method->invoke(null, ['pt-BR', 'pt']));
+        $this->assertStringNotContainsString('pt-BR', self::stringOf($method->invoke(null, ['pt-BR', 'pt']), 'languageFilter result'));
     }
 
+    /**
+     * @param array<string,string> $params
+     * @param string|null          $languageCsv
+     * @param array<string,string> $expected
+     */
     #[DataProvider('withLanguagesProvider')]
     public function test_with_languages(array $params, ?string $languageCsv, array $expected): void
     {
@@ -4459,7 +4448,7 @@ final class OpenSubtitlesProviderTest extends TestCase
         $method->setAccessible(true);
         $method->invoke($provider, 'https://api.opensubtitles.com/api/v1/login');
 
-        $clients = $prop->getValue($provider);
+        $clients = self::cachedClients($provider);
         $this->assertCount(1, $clients);
         $this->assertArrayHasKey('api.opensubtitles.com', $clients);
         $this->assertInstanceOf(\Workerman\Http\Client::class, $clients['api.opensubtitles.com']);
@@ -4496,6 +4485,78 @@ final class OpenSubtitlesProviderTest extends TestCase
     {
         /** @var array<string, \Workerman\Http\Client> */
         return (new \ReflectionProperty(OpenSubtitlesProvider::class, 'httpClients'))->getValue($provider);
+    }
+
+    /**
+     * Boundary parsers for reflection results (PHPStan level 9, finding 016):
+     * ReflectionMethod::invoke()/ReflectionProperty::getValue() hand back
+     * mixed, so every typed access goes through an explicit shape check that
+     * fails the test loudly before an offset or property is read off a value
+     * of the wrong shape.
+     *
+     * @return array<array-key, mixed>
+     */
+    private static function hashOf(mixed $value, string $context): array
+    {
+        if (!is_array($value)) {
+            self::fail($context . ': expected array, got ' . get_debug_type($value));
+        }
+
+        return $value;
+    }
+
+    /** @return list<array<array-key, mixed>> */
+    private static function listOfHashes(mixed $value, string $context): array
+    {
+        $rows = self::hashOf($value, $context);
+        $out = [];
+        foreach ($rows as $row) {
+            $out[] = self::hashOf($row, $context . ' entry');
+        }
+
+        return $out;
+    }
+
+    /** @return list<SubtitleCandidate> */
+    private static function candidatesOf(mixed $value, string $context): array
+    {
+        $rows = self::hashOf($value, $context);
+        $out = [];
+        foreach ($rows as $row) {
+            if (!$row instanceof SubtitleCandidate) {
+                self::fail($context . ' entry: expected SubtitleCandidate, got ' . get_debug_type($row));
+            }
+            $out[] = $row;
+        }
+
+        return $out;
+    }
+
+    private static function objectOf(mixed $value, string $context): object
+    {
+        if (!is_object($value)) {
+            self::fail($context . ': expected object, got ' . get_debug_type($value));
+        }
+
+        return $value;
+    }
+
+    private static function stringOf(mixed $value, string $context): string
+    {
+        if (!is_string($value)) {
+            self::fail($context . ': expected string, got ' . get_debug_type($value));
+        }
+
+        return $value;
+    }
+
+    private static function boolOf(mixed $value, string $context): bool
+    {
+        if (!is_bool($value)) {
+            self::fail($context . ': expected bool, got ' . get_debug_type($value));
+        }
+
+        return $value;
     }
 
     /**
@@ -4640,17 +4701,13 @@ final class OpenSubtitlesProviderTest extends TestCase
         $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
         $cap = self::httpClientHostCap();
 
-        $idleSocket = function (bool $expectClose, int $id): \Workerman\Connection\AsyncTcpConnection {
-            $connection = $this->getMockBuilder(\Workerman\Connection\AsyncTcpConnection::class)
-                ->disableOriginalConstructor()
-                ->onlyMethods(['close'])
-                ->getMock();
-            $connection->expects($expectClose ? $this->once() : $this->never())->method('close');
-            $connection->id = $id;
-            $connection->address = 'idle:443';
-
-            return $connection;
-        };
+        // The vendor's ConnectionPool::delete() unsets the idle bucket by
+        // (address, id); IdleConnectionDouble carries both slots as real
+        // typed properties so the pool-side contract needs no dynamic
+        // writes on a constructor-skipped mock.
+        $victim1 = new IdleConnectionDouble(1);
+        $victim2 = new IdleConnectionDouble(2);
+        $survivor = new IdleConnectionDouble(3);
         $poolOf = static function (\Workerman\Http\Client $client): \Workerman\Http\ConnectionPool {
             $pool = (new \ReflectionProperty(\Workerman\Http\Client::class, '_connectionPool'))->getValue($client);
             self::assertInstanceOf(\Workerman\Http\ConnectionPool::class, $pool);
@@ -4660,10 +4717,10 @@ final class OpenSubtitlesProviderTest extends TestCase
         $idle = new \ReflectionProperty(\Workerman\Http\ConnectionPool::class, 'idle');
 
         $victimPool = $poolOf(self::dialHost($provider, 'victim.opensubtitles.org'));
-        $idle->setValue($victimPool, ['idle:443' => [1 => $idleSocket(true, 1), 2 => $idleSocket(true, 2)]]);
+        $idle->setValue($victimPool, ['idle:443' => [1 => $victim1, 2 => $victim2]]);
 
         $survivorPool = $poolOf(self::dialHost($provider, 'survivor.opensubtitles.org'));
-        $idle->setValue($survivorPool, ['idle:443' => [3 => $idleSocket(false, 3)]]);
+        $idle->setValue($survivorPool, ['idle:443' => [3 => $survivor]]);
 
         for ($i = 2; $i < $cap; $i++) {
             self::dialHost($provider, "cdn{$i}.opensubtitles.org");
@@ -4672,7 +4729,10 @@ final class OpenSubtitlesProviderTest extends TestCase
 
         $this->assertArrayNotHasKey('victim.opensubtitles.org', self::cachedClients($provider));
         $this->assertSame([], $idle->getValue($victimPool), 'closed sockets are removed from the evicted pool');
-        $this->assertCount(1, (array) $idle->getValue($survivorPool)['idle:443']);
+        $this->assertSame(1, $victim1->closeCount, 'the first idle victim socket is closed');
+        $this->assertSame(1, $victim2->closeCount, 'the second idle victim socket is closed');
+        $this->assertSame(0, $survivor->closeCount, 'the surviving client keeps its idle socket open');
+        $this->assertCount(1, self::hashOf(self::hashOf($idle->getValue($survivorPool), 'survivor idle map')['idle:443'] ?? [], 'survivor idle bucket'));
     }
 
     /**
@@ -4944,49 +5004,10 @@ final class OpenSubtitlesProviderTest extends TestCase
      * point httpRequest() dials through — records the complete options
      * array, and delivers queued canned responses synchronously, so the
      * cooperative-wait loop never sleeps and no socket is ever opened.
-     *
-     * @return object{dials: list<array{url: string, options: array<string, mixed>}>, pending: list<\Workerman\Http\Response|\Throwable>}
      */
-    private function installRecordingHttpClient(OpenSubtitlesProvider $provider): object
+    private function installRecordingHttpClient(OpenSubtitlesProvider $provider): RecordingHttpClient
     {
-        $recorder = new class extends \Workerman\Http\Client {
-            /** @var list<array{url: string, options: array<string, mixed>}> */
-            public array $dials = [];
-
-            /** @var list<\Workerman\Http\Response|\Throwable> */
-            public array $pending = [];
-
-            /**
-             * Optional hook run while the dial is "on the wire" (before the
-             * canned response is delivered) — stands in for whatever another
-             * coroutine does to the provider during the cooperative wait.
-             */
-            public ?\Closure $duringRequest = null;
-
-            /** Skips the parent constructor on purpose: no pool, no event loop. */
-            public function __construct(array $options = [])
-            {
-            }
-
-            public function request(string $url, array $options = []): mixed
-            {
-                $this->dials[] = ['url' => $url, 'options' => $options];
-
-                if ($this->duringRequest !== null) {
-                    ($this->duringRequest)($url);
-                }
-
-                $next = array_shift($this->pending);
-
-                if ($next instanceof \Throwable) {
-                    $options['error']($next);
-                } elseif ($next !== null) {
-                    $options['success']($next);
-                }
-
-                return null;
-            }
-        };
+        $recorder = new RecordingHttpClient();
 
         $prop = new \ReflectionProperty(OpenSubtitlesProvider::class, 'httpClients');
         $prop->setAccessible(true);
@@ -5205,13 +5226,14 @@ final class OpenSubtitlesProviderTest extends TestCase
         $originalContent = file_get_contents($manifestPath);
         file_put_contents($backupPath, $originalContent);
 
+        $prop = new \ReflectionProperty(OpenSubtitlesProvider::class, 'cachedPluginVersion');
+        $prop->setAccessible(true);
+
         try {
             // Write malformed JSON
             file_put_contents($manifestPath, '{ invalid json }');
 
-            // Use reflection to clear the cached version
-            $prop = new \ReflectionProperty(OpenSubtitlesProvider::class, 'cachedPluginVersion');
-            $prop->setAccessible(true);
+            // Clear the cached version so the malformed manifest is read now.
             $prop->setValue(null, null);
 
             // Now create a provider and call pluginVersion via searchByPath
@@ -5321,7 +5343,7 @@ final class OpenSubtitlesProviderTest extends TestCase
             ],
         ];
 
-        $result = $method->invoke($provider, $raw, 'hash');
+        $result = self::candidatesOf($method->invoke($provider, $raw, 'hash'), 'mapCandidates result');
         $this->assertCount(1, $result);
         $this->assertSame('999', $result[0]->downloadId);
     }
@@ -5357,7 +5379,7 @@ final class OpenSubtitlesProviderTest extends TestCase
             ],
         ];
 
-        $result = $method->invoke($provider, $raw, 'srt');
+        $result = self::listOfHashes($method->invoke($provider, $raw, 'srt'), 'filterSubtitles result');
         // Entry 1 is skipped (no attributes -> no file_id), entry 2 is skipped
         // too (no usable language — the parser never fabricates a default),
         // entry 3 passes with its real language.
@@ -5384,7 +5406,7 @@ final class OpenSubtitlesProviderTest extends TestCase
             ],
         ];
 
-        $result = $method->invoke($provider, $raw, 'srt');
+        $result = self::listOfHashes($method->invoke($provider, $raw, 'srt'), 'filterSubtitles result');
         $this->assertCount(0, $result);
     }
 
@@ -5591,7 +5613,7 @@ final class OpenSubtitlesProviderTest extends TestCase
             ],
         ];
 
-        $result = $method->invoke($provider, $raw, 'srt');
+        $result = self::listOfHashes($method->invoke($provider, $raw, 'srt'), 'filterSubtitles result');
         $this->assertCount(1, $result);
         $this->assertSame('123456', $result[0]['id']);
     }
@@ -5627,7 +5649,7 @@ final class OpenSubtitlesProviderTest extends TestCase
             ],
         ];
 
-        $result = $method->invoke($provider, $raw, 'srt');
+        $result = self::listOfHashes($method->invoke($provider, $raw, 'srt'), 'filterSubtitles result');
         // Only the second entry should pass (file_id is int)
         $this->assertCount(1, $result);
         $this->assertSame(123456, $result[0]['file_id']);
@@ -5658,7 +5680,7 @@ final class OpenSubtitlesProviderTest extends TestCase
             ],
         ];
 
-        $result = $method->invoke($provider, $raw, 'srt');
+        $result = self::listOfHashes($method->invoke($provider, $raw, 'srt'), 'filterSubtitles result');
         // Only the entry with valid file_id (999) should be kept
         $this->assertCount(1, $result);
         $this->assertSame(999, $result[0]['file_id']);
@@ -5673,7 +5695,7 @@ final class OpenSubtitlesProviderTest extends TestCase
         $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
 
         // Create a transport that throws an OpenSubtitlesException
-        $transport = function (string $method, string $url, array $headers, ?string $body) use (&$history): array {
+        $transport = function (string $method, string $url, array $headers, ?string $body): array {
             throw new OpenSubtitlesException('Connection refused');
         };
 
@@ -5713,7 +5735,7 @@ final class OpenSubtitlesProviderTest extends TestCase
             ],
         ];
 
-        $result = $method->invoke($provider, $raw, 'srt');
+        $result = self::listOfHashes($method->invoke($provider, $raw, 'srt'), 'filterSubtitles result');
         $this->assertCount(1, $result);
         $this->assertSame(123, $result[0]['file_id']);
     }
@@ -5739,10 +5761,10 @@ final class OpenSubtitlesProviderTest extends TestCase
             ],
         ];
 
-        $result = $method->invoke($provider, $raw, 'srt');
+        $result = self::listOfHashes($method->invoke($provider, $raw, 'srt'), 'filterSubtitles result');
         $this->assertCount(1, $result);
         // cd_number should default to 1 when not an int
-        $this->assertSame(1, $result[0]['files'][0]['cd_number']);
+        $this->assertSame(1, self::listOfHashes($result[0]['files'] ?? null, 'files rows')[0]['cd_number']);
     }
 
     /**
@@ -5766,7 +5788,7 @@ final class OpenSubtitlesProviderTest extends TestCase
             ],
         ];
 
-        $result = $method->invoke($provider, $raw, 'srt');
+        $result = self::listOfHashes($method->invoke($provider, $raw, 'srt'), 'filterSubtitles result');
         $this->assertCount(1, $result);
         $this->assertSame('', $result[0]['id']);
     }
@@ -5793,7 +5815,7 @@ final class OpenSubtitlesProviderTest extends TestCase
             ],
         ];
 
-        $result = $method->invoke($provider, $raw, 'srt');
+        $result = self::listOfHashes($method->invoke($provider, $raw, 'srt'), 'filterSubtitles result');
         $this->assertCount(1, $result);
         $this->assertNull($result[0]['imdb_id']);
     }
@@ -5820,7 +5842,7 @@ final class OpenSubtitlesProviderTest extends TestCase
             ],
         ];
 
-        $result = $method->invoke($provider, $raw, 'srt');
+        $result = self::listOfHashes($method->invoke($provider, $raw, 'srt'), 'filterSubtitles result');
         $this->assertCount(1, $result);
         $this->assertTrue($result[0]['hearing_impaired']);
     }
@@ -5847,7 +5869,7 @@ final class OpenSubtitlesProviderTest extends TestCase
             ],
         ];
 
-        $result = $method->invoke($provider, $raw, 'srt');
+        $result = self::listOfHashes($method->invoke($provider, $raw, 'srt'), 'filterSubtitles result');
         $this->assertCount(1, $result);
         $this->assertSame(8.5, $result[0]['rating']);
     }
@@ -5874,7 +5896,7 @@ final class OpenSubtitlesProviderTest extends TestCase
             ],
         ];
 
-        $result = $method->invoke($provider, $raw, 'srt');
+        $result = self::listOfHashes($method->invoke($provider, $raw, 'srt'), 'filterSubtitles result');
         $this->assertCount(1, $result);
         $this->assertSame(24.0, $result[0]['fps']);
     }
@@ -5900,7 +5922,7 @@ final class OpenSubtitlesProviderTest extends TestCase
             ],
         ];
 
-        $result = $method->invoke($provider, $raw, 'srt');
+        $result = self::listOfHashes($method->invoke($provider, $raw, 'srt'), 'filterSubtitles result');
         $this->assertCount(1, $result);
         // Should default to "subtitle.srt"
         $this->assertSame('subtitle.srt', $result[0]['filename']);
@@ -5943,7 +5965,7 @@ final class OpenSubtitlesProviderTest extends TestCase
             ],
         ];
 
-        $result = $method->invoke($provider, $raw, 'srt');
+        $result = self::listOfHashes($method->invoke($provider, $raw, 'srt'), 'filterSubtitles result');
         $this->assertCount(3, $result);
         // Should be sorted: 1000 (id=2), 100 (id=3), 10 (id=1)
         $this->assertSame(1000, $result[0]['downloads']);
@@ -5982,7 +6004,7 @@ final class OpenSubtitlesProviderTest extends TestCase
         $expected = ['a', 'b', 'c', 'd'];
         foreach ([$expected, array_reverse($raw)] as $pass => $_) {
             $input = $pass === 0 ? $raw : array_reverse($raw);
-            $result = $method->invoke($provider, $input, 'srt');
+            $result = self::listOfHashes($method->invoke($provider, $input, 'srt'), 'filterSubtitles result');
             $this->assertSame(
                 $expected,
                 array_column($result, 'id'),
@@ -6021,7 +6043,7 @@ final class OpenSubtitlesProviderTest extends TestCase
             $row('c', 10),
         ];
 
-        $result = $method->invoke($provider, $raw, 'srt');
+        $result = self::listOfHashes($method->invoke($provider, $raw, 'srt'), 'filterSubtitles result');
 
         $this->assertSame(
             ['c', 'b', 'a'],
@@ -6231,5 +6253,129 @@ final class OpenSubtitlesProviderTest extends TestCase
         $this->assertCount(2, $history, 'login + search must ride the seam');
         $this->assertStringNotContainsString('cooperative wait ran its FULL deadline', $log);
         $this->assertStringNotContainsString('usleep() did not yield', $log);
+    }
+}
+/**
+ * PSR-3 logger double recording every (level, message) pair.
+ *
+ * Named rather than anonymous (S-opensub-11, finding 016): an object behind a
+ * docblock intersection shape loses its methods and freezes property writes at
+ * PHPStan level 9 — the first gated analysis convicted has() and the recorder
+ * fields exactly for that. A named class keeps the shape honest.
+ */
+final class LevelRecordingLogger extends \Psr\Log\AbstractLogger
+{
+    /** @var list<array{0:string, 1:string}> */
+    public array $records = [];
+
+    public function log(mixed $level, \Stringable|string $message, array $context = []): void
+    {
+        $this->records[] = [
+            is_string($level) ? $level : throw new \InvalidArgumentException('logger level must be a string'),
+            (string) $message,
+        ];
+    }
+
+    public function has(string $level, string $needle): bool
+    {
+        foreach ($this->records as [$recordLevel, $line]) {
+            if ($recordLevel === $level && str_contains($line, $needle)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+}
+
+/**
+ * Recording stand-in for Workerman's HTTP client: every dial is captured and
+ * queued responses/failures are delivered synchronously (no socket, no pool,
+ * no event loop — the parent constructor is skipped deliberately). Named for
+ * the same level-9 reason as LevelRecordingLogger.
+ */
+final class RecordingHttpClient extends \Workerman\Http\Client
+{
+    /** @var list<array{url: string, options: array<string, mixed>}> */
+    public array $dials = [];
+
+    /** @var list<\Workerman\Http\Response|\Throwable> */
+    public array $pending = [];
+
+    /**
+     * Optional hook run while the dial is "on the wire" (before the canned
+     * response is delivered) — stands in for whatever another coroutine does
+     * to the provider during the cooperative wait.
+     */
+    public ?\Closure $duringRequest = null;
+
+    public function __construct()
+    {
+        // Intentionally empty: no pool, no event loop (parent skipped).
+    }
+
+    /**
+     * @param array{success?: callable(\Workerman\Http\Response): void, error?: callable(\Throwable): void, ...} $options
+     */
+    public function request(string $url, array $options = []): mixed
+    {
+        $this->dials[] = ['url' => $url, 'options' => $options];
+
+        if ($this->duringRequest !== null) {
+            ($this->duringRequest)($url);
+        }
+
+        $next = array_shift($this->pending);
+
+        if ($next instanceof \Throwable) {
+            $onError = $options['error'] ?? null;
+            if (!is_callable($onError)) {
+                throw new \LogicException('RecordingHttpClient: a queued failure needs an error callback');
+            }
+            $onError($next);
+        } elseif ($next !== null) {
+            $onSuccess = $options['success'] ?? null;
+            if (!is_callable($onSuccess)) {
+                throw new \LogicException('RecordingHttpClient: a queued response needs a success callback');
+            }
+            $onSuccess($next);
+        }
+
+        return null;
+    }
+}
+
+/**
+ * Idle-pool connection double for the eviction proof.
+ *
+ * The vendor's ConnectionPool::delete() unsets the idle bucket keyed by
+ * ($connection->address, $connection->id); AsyncTcpConnection only carries
+ * address as a property set at connect time, which a constructor-skipped
+ * mock never initialises. This double declares both slots as real typed
+ * properties and counts close() calls, so the pool-side contract is
+ * expressed directly instead of via dynamic writes on a mock, and the
+ * close expectation survives as an explicit assertion.
+ */
+final class IdleConnectionDouble extends \Workerman\Connection\AsyncTcpConnection
+{
+    /** Pool bucket key the vendor deletes by — fixed for the eviction tests. */
+    public string $address;
+
+    public int $closeCount = 0;
+
+    /**
+     * Skips the parent constructor on purpose: this socket is only ever
+     * placed into a pool map, it never connects.
+     */
+    public function __construct(int $id)
+    {
+        // Parent constructor binds sockets; the pool double never connects.
+        $this->id = $id;
+        $this->address = 'idle:443';
+    }
+
+    public function close(mixed $data = null, bool $raw = false): void
+    {
+        $this->closeCount++;
     }
 }
