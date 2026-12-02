@@ -15,17 +15,57 @@ This plugin integrates [OpenSubtitles](https://www.opensubtitles.com/) into the 
 
 ## Install
 
-The plugin is unsigned by design. Install via the Phlix admin UI:
+The plugin is unsigned by design (`signature: null`); its supply-chain
+trust comes from the curated catalog pin described below. Install via
+the Phlix admin UI:
 
 1. Log in to your Phlix server as an admin user (`users.is_admin = 1`).
 2. Browse to `/admin/plugins`.
-3. Paste this URL into the **Install from URL** form and submit:
+3. Choose an install path:
 
-   ```
-   https://raw.githubusercontent.com/detain/phlix-plugin-opensubtitles/master/plugin.json
-   ```
+   - **Curated catalog (recommended).** The server's plugin catalog
+     (`detain/phlix-plugins`) carries a verified release entry for this
+     plugin with a pinned artifact `sha256`. Installing from the
+     catalog on the Plugins page satisfies the host's default-deny
+     supply-chain gate with no operator overrides.
+   - **Install from URL.** Paste an **archive** URL into the **Install
+     from URL** form (backed by `POST /api/v1/admin/plugins/install`,
+     which classifies a remote source by its file extension — so the
+     URL must name an archive, e.g. the GitHub archive-tag form):
 
-4. Configure your OpenSubtitles API key in the plugin settings.
+     ```
+     https://github.com/detain/phlix-plugin-opensubtitles/archive/refs/tags/v0.6.0.tar.gz
+     ```
+
+     GitHub answers that URL shape with the single vetted
+     `codeload.github.com` redirect hop the installer follows. The hop
+     landed on the server's master branch on 2026-11-05 (`45922861`)
+     and no server release tag carries it yet — on an older released
+     build a URL install is refused with a redirect error until the
+     host is updated (in a server checkout,
+     `git describe --contains 45922861` names the first tag built at or
+     after the cure; today it errors — no release contains the commit
+     yet).
+
+4. A raw `plugin.json` URL does **not** work with this plugin, by host
+   design: the installer treats a `.json` URL as a *stub manifest* that
+   must carry a top-level `source` field pointing at the real archive,
+   and this plugin's manifest has none — such installs fail with
+   `Stub plugin.json must contain a "source" field pointing at a tarball
+   or zip.`
+5. Default-deny supply-chain gate: a remote source that is not pinned in
+   the curated catalog is refused with
+   `Refusing to install unverified plugin source …: the catalog entry
+   has no pinned artifact sha256 …` The operator escape is
+   `PHLIX_PLUGINS_ALLOW_UNVERIFIED=1` in the server environment; it logs
+   a warning and is meant as a temporary override — catalog-pinned
+   installs and local `file://` sources never need it.
+6. **Enable the plugin.** Installing only persists the plugin row; it
+   lands **disabled**. Flip its toggle on the Plugins page (or send
+   `POST /api/v1/admin/plugins/{name}/enable`). Until it is enabled the
+   provider is never wired into the subtitle registry and every call
+   throws `OpenSubtitles provider is not enabled` (see Known errors).
+7. Configure your OpenSubtitles API key in the plugin settings.
 
 ## Host runtime requirement
 
@@ -65,13 +105,22 @@ Configure these in the Phlix admin **Plugins → Configure** dialog.
 | `password`   | No       | yes    | —       | OpenSubtitles.com password. Only used with the username. |
 | `language`   | No       | —      | `en`    | Default language for the low-level `*Raw` searches when the caller omits one — sent verbatim, so provider-domain codes are expected (`en`, `pb`). The contract searches filter by the host-passed per-request language list (which normalizes estate BCP-47 codes: `pt-BR` maps to the provider's legacy `pb`, other region subtags are stripped, e.g. `en-US` → `en`) and ignore this setting. |
 | `format`     | No       | —      | `srt`   | Requested download format: `srt`, `ass`, or `vtt` (anything else falls back to `srt`). Sent to the API as `sub_format` on each metered download, where the provider applies any conversion server-side; it never filters searches. |
-| `priority`   | No       | —      | `10`    | Ranking weight for this subtitle source relative to others. Lower runs first (0 = highest priority); admins can override the effective order via the server subtitle-provider priority list. |
+| `priority`   | No       | —      | `10`    | Fallback ranking weight for subtitle sources the server's ordered `subtitles.provider_priority` list does not name — lower runs first (0 = highest priority). The list is consulted first and its shipped default already leads with `opensubtitles`; while this plugin is the only subtitle source in the estate the integer has no observable effect. The list lives in the server's `config/subtitles.php` (read live, DB-overridable; it has no curated-schema key yet, so it is not exposed in the admin UI). |
 
 ### Where to get your API key
 
 Create a **consumer** (API application) on OpenSubtitles.com and copy its API key:
 [opensubtitles.com/en/consumers](https://www.opensubtitles.com/en/consumers). Providing your
 account `username`/`password` as well is optional but raises your download quota.
+
+### Where your settings rest
+
+`secret: true` masks `api_key` and `password` in the admin UI and the
+logs — it is not at-rest encryption. The host persists plugin settings
+as plaintext JSON in its `plugin_settings` table, so read access to the
+server database — or its backups — recovers the stored values. Treat the
+database as secret material and rotate the OpenSubtitles consumer key if
+it is ever exposed.
 
 ## How it works
 
@@ -121,9 +170,61 @@ exception base around `download()` would miss it. The low-level `downloadRaw()`
 signals the same condition as `OpenSubtitlesQuotaExceededException` (a subclass
 of `OpenSubtitlesException`) — the type `download()` translates from. Once the
 API reports an exhausted window (`remaining: 0` with a future
-`reset_time_utc`), further downloads are refused locally with the same
-boundary types until that reset — the plugin never re-dials a window the
-vendor declared dead.
+`reset_time_utc`), further downloads are refused locally with those same
+two exception types — `QuotaExceeded` from `download()`,
+`OpenSubtitlesQuotaExceededException` from `downloadRaw()` — until that
+reset; the plugin never re-dials a window the vendor declared dead.
+
+## Runtime guards
+
+Beyond the API semantics above, the provider enforces local safety
+guards on every call:
+
+- **Download-link trust gate.** The step-2 link returned by
+  `POST /download` is fetched only when its host is `opensubtitles.com`
+  or `opensubtitles.org` (exact or subdomain) over HTTPS on the default
+  port (443); anything else — unparseable URLs included — is refused
+  fail-closed, and that fetch never carries the `Api-Key` or session
+  token.
+- **Response size cap.** Download bodies are capped at 10 MiB
+  (`MAX_RESPONSE_BYTES`): the transfer is aborted mid-stream once the
+  cap is exceeded, and a malformed oversized envelope is caught by the
+  same check.
+- **Deferral latches.** An HTTP 429 (`Retry-After`, delta-seconds or
+  HTTP-date) and an exhausted-quota window each latch locally for the
+  advertised duration, clamped to 24 hours (`MAX_LATCH_WINDOW_SEC`);
+  quota reset times are parsed as UTC. Inside a latched window searches
+  and downloads fail fast without touching the network, and a passed
+  window clears itself on the next call.
+- **Strict TLS.** Every connection verifies the peer certificate and its
+  hostname on TLS 1.2 or higher; self-signed certificates are rejected
+  and the provider never degrades to an insecure transport. The optional
+  `PHLIX_OPENSUBTITLES_CA_BUNDLE` environment variable selects the trust
+  anchor; a missing or unreadable bundle fails loudly rather than
+  silently disabling verification.
+
+## Known errors
+
+The exact refusal strings raised by this plugin, and what they mean:
+
+- ``OpenSubtitles provider is not enabled`` — the plugin is installed
+  but still disabled: installing only persists the plugin row (Install
+  step 6). Enable it before the subtitle pipeline can use it.
+- ``OpenSubtitles provider is not configured: the required `api_key`
+  setting is empty; refusing an uncredentialed request`` — raised by
+  every business call while `api_key` is empty. The manifest's
+  `required: true` flag is advisory metadata the host does not enforce
+  at save time; the provider enforces the requirement itself at each
+  call boundary, so no uncredentialed request ever reaches the vendor.
+  Set a consumer API key (Configuration).
+- ``HTTP response exceeded the 10 MiB cap`` — a download-link transfer
+  grew past `MAX_RESPONSE_BYTES` and was aborted (Runtime guards); the
+  oversized response is never buffered.
+
+Install-side refusals — `Stub plugin.json must contain a "source" field
+pointing at a tarball or zip.` and `Refusing to install unverified
+plugin source …` — come from the host installer, not this plugin; see
+Install steps 4 and 5.
 
 ## User-Agent & OpenSubtitles ToS
 

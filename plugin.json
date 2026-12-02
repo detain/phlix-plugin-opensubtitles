@@ -56,7 +56,7 @@
             "default": 10,
             "tier": "advanced",
             "label": "Source priority",
-            "description": "Ranking weight for this subtitle source relative to others. Lower runs first (0 = highest priority). Admins can still override the effective order via the server subtitle-provider priority list."
+            "description": "Fallback ranking weight used only for subtitle sources the server's ordered subtitles.provider_priority list does not name; lower runs first (0 = highest priority). The consulted-first priority list already names this plugin, and while it is the estate's only subtitle source the integer has no observable effect."
         }
     },
     "signature": null
