@@ -869,11 +869,17 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         }
 
         $lifetime = max($seconds - self::TOKEN_EXPIRY_SAFETY_SEC, 0);
-        // Saturate before scaling: an absurd `expires_in` must not overflow
-        // the nanosecond multiplication into a float (still ~292 years).
-        $lifetime = min($lifetime, intdiv(PHP_INT_MAX, self::NANOSECONDS_PER_SECOND));
+        $base = self::monotonicNs();
+        // Scale only what fits: adding the nanosecond lifetime onto the
+        // monotonic base would overflow the int for absurd values, so past
+        // the representable horizon the deadline is dropped (null — "no
+        // local deadline") rather than saturating at a ceiling that would
+        // mis-expire long before the advertised date.
+        if ($lifetime > intdiv(PHP_INT_MAX - $base, self::NANOSECONDS_PER_SECOND)) {
+            return null;
+        }
 
-        return self::monotonicNs() + $lifetime * self::NANOSECONDS_PER_SECOND;
+        return $base + $lifetime * self::NANOSECONDS_PER_SECOND;
     }
 
     /**
@@ -2371,19 +2377,47 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     /**
      * Parse a provider-supplied timestamp as a UTC-anchored epoch.
      *
-     * Mirrors the phlix-shared `QuotaExceeded::normaliseResetTime()` law:
-     * naive values (`2026-11-22 12:00:00`) are anchored to UTC, never to the
-     * host default timezone, while a value carrying its own zone (`Z`,
-     * `+05:30`, `GMT`) keeps its embedded zone. Unparsable junk yields null
-     * — no window latches — rather than a stray epoch. (finding 006)
+     * Mirrors the phlix-shared `QuotaExceeded::normaliseResetTime()` law: the
+     * shape gate runs BEFORE the parser, so relative tokens the bare
+     * constructor happily admits (`+1 day`, `next monday`) are rejected to
+     * null instead of silently latching a window around the host clock. Only
+     * two families are admitted — full-ISO dates with optional time and
+     * optional zone (`2026-11-22`, `2026-11-22T12:00:00Z`,
+     * `2026-11-22 17:00:00+05:00`) and RFC-1123/HTTP-dates (`Wed, 21 Oct 2015
+     * 07:28:00 GMT`, the Retry-After wire form, which must keep latching).
+     * Surrounding whitespace is trimmed; naive (zone-less) values anchor to
+     * UTC, never to the host default timezone, while a value carrying its own
+     * zone (`Z`, `+05:30`, `GMT`) keeps its embedded zone. Anything else —
+     * rejected shape, thrown exception, or a parsed-with-warning string —
+     * yields null: no window latches, rather than a stray epoch.
+     * (finding 006, S-opensub-05 M1)
      */
     private static function parseUtcTimestamp(string $value): ?int
     {
+        $value = trim($value);
+
+        $isoShape = '/^\d{4}-\d{2}-\d{2}'
+            . '(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i';
+        $httpDateShape = '/^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} (?:GMT|UTC|[+-]\d{4})$/';
+
+        if (!preg_match($isoShape, $value) && !preg_match($httpDateShape, $value)) {
+            return null;
+        }
+
         try {
-            return (new DateTimeImmutable($value, new DateTimeZone('UTC')))->getTimestamp();
+            $parsed = new DateTimeImmutable($value, new DateTimeZone('UTC'));
         } catch (Throwable) {
             return null;
         }
+
+        // PHP >= 8.2 returns false when the parse was completely clean; a
+        // non-false result means warnings/errors accompanied the value.
+        $errors = DateTimeImmutable::getLastErrors();
+        if ($errors !== false && ($errors['warning_count'] > 0 || $errors['error_count'] > 0)) {
+            return null;
+        }
+
+        return $parsed->getTimestamp();
     }
 
     /**

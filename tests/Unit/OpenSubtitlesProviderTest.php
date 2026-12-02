@@ -357,6 +357,56 @@ final class OpenSubtitlesProviderTest extends TestCase
     }
 
     /**
+     * S-opensub-05 (M2): a login body advertising PHP_INT_MAX as expires_in
+     * must degrade to an int-or-null deadline — never a TypeError from the
+     * monotonic base + lifetime·1e9 addition overflowing. Past the sane
+     * horizon the deadline is dropped (null): the token then lives until the
+     * enable cycle resets it, the documented posture for insane values.
+     */
+    public function test_login_expiry_of_php_int_max_degrades_to_null_deadline_never_throws(): void
+    {
+        $provider = $this->providerWithCredentials();
+
+        $history = [];
+        $this->installFakeTransport($provider, [
+            self::response(200, '{"token":"tok-max","expires_in":9223372036854775807}'),
+            self::response(200, '{"data":[]}'),
+            self::response(200, '{"data":[]}'),
+        ], $history);
+
+        $provider->onEnable($this->stubContainer());
+        $this->assertSame([], $provider->searchByImdbIdRaw('tt1'));
+        $this->assertTrue($provider->isLoggedIn());
+        $this->assertNull($this->privateProperty($provider, 'tokenDeadlineNs'));
+
+        // A null deadline means un-expiring, not already-expired: the next
+        // business call must reuse the token, not re-login.
+        $this->assertSame([], $provider->searchByImdbIdRaw('tt2'));
+
+        $loginCalls = array_filter($history, static fn (array $h): bool => str_ends_with($h['url'], '/login'));
+        $this->assertCount(1, $loginCalls, 'an insane lifetime must not force a re-login');
+    }
+
+    /**
+     * S-opensub-05 (M2): the deadline helper itself — PHP_INT_MAX as lifetime
+     * must come back int-or-null (never throw); an ordinary lifetime still
+     * returns a future nanosecond deadline.
+     */
+    public function test_token_deadline_helper_returns_int_or_null_for_php_int_max_lifetime(): void
+    {
+        $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'tokenDeadlineFrom');
+        $method->setAccessible(true);
+
+        $horizon = $method->invoke(null, PHP_INT_MAX);
+        $this->assertTrue(is_int($horizon) || $horizon === null, 'the helper must never throw on overflow');
+        $this->assertNull($horizon, 'beyond the sane horizon the deadline is dropped');
+
+        $deadline = $method->invoke(null, 3600);
+        $this->assertIsInt($deadline);
+        $this->assertGreaterThan(hrtime(true), $deadline);
+    }
+
+    /**
      * A 401 mid-session (token invalidated server-side) must invalidate,
      * re-login once, and retry the search transparently.
      */
@@ -1259,6 +1309,134 @@ final class OpenSubtitlesProviderTest extends TestCase
         } finally {
             date_default_timezone_set($originalTimezone);
         }
+    }
+
+    /**
+     * S-opensub-05 (M1): parseUtcTimestamp is a SHAPED parser, not a general
+     * strtotime: relative tokens the bare constructor happily admits must be
+     * rejected to null before the parser ever runs, while both families that
+     * legitimately reach it — full-ISO (optional zone) and RFC-1123/HTTP-date
+     * (the Retry-After latch path) — must keep resolving exactly.
+     */
+    public function test_parse_utc_timestamp_admits_only_absolute_shapes(): void
+    {
+        $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'parseUtcTimestamp');
+        $method->setAccessible(true);
+
+        foreach (
+            ['+1 day', 'next monday', '2026-07-13 next monday', 'now', '-1 week',
+                'garbage', '2026-13-45', '0', '12345', '2026-11-22 12:00:00 UTC extra',] as $rejected
+        ) {
+            $this->assertNull(
+                $method->invoke(null, $rejected),
+                "'{$rejected}' is not an absolute UTC timestamp shape",
+            );
+        }
+
+        $this->assertSame(1795348800, $method->invoke(null, '  2026-11-22 12:00:00  '), 'padded naive must trim then anchor UTC');
+        $this->assertSame(1795348800, $method->invoke(null, '2026-11-22 12:00:00'), 'naive iso must anchor to UTC');
+        $this->assertSame(1795348800, $method->invoke(null, '2026-11-22T12:00:00Z'), 'Z must anchor to UTC');
+        $this->assertSame(1795348800, $method->invoke(null, '2026-11-22T17:00:00+05:00'), 'embedded zone must be honored');
+        $this->assertSame(1445412480, $method->invoke(null, 'Wed, 21 Oct 2015 07:28:00 GMT'), 'RFC-1123 Retry-After must latch');
+        $this->assertSame(1445412480, $method->invoke(null, 'Wed, 21 Oct 2015 07:28:00 -0000'), 'legacy -0000 must latch');
+
+        $target = time() + 3600;
+        $this->assertSame(
+            $target,
+            $method->invoke(null, gmdate(DATE_RFC7231, $target)),
+            'a future HTTP-date Retry-After must resolve to its exact epoch',
+        );
+    }
+
+    /**
+     * @return list<array{0:string}>
+     */
+    public static function relativeResetTokenProvider(): array
+    {
+        return [
+            'plus one day' => ['+1 day'],
+            'next monday' => ['next monday'],
+            'date-prefixed relative suffix' => ['2026-07-13 next monday'],
+        ];
+    }
+
+    /**
+     * S-opensub-05 (M1): a 429 whose Retry-After is a RELATIVE token must not
+     * latch the rate window — the parser rejects it, the second search dials
+     * normally, and no phantom "deferred until" state is kept.
+     */
+    #[DataProvider('relativeResetTokenProvider')]
+    public function test_relative_retry_after_does_not_latch_the_rate_window(string $token): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+
+        $history = [];
+        $this->installFakeTransport($provider, [
+            self::response(429, '{"message":"slow down"}', ['Retry-After' => $token]),
+            self::response(200, '{"data":[]}'),
+        ], $history);
+
+        $provider->onEnable($this->stubContainer());
+
+        try {
+            $provider->searchByImdbIdRaw('tt1');
+            $this->fail('Expected the 429 to surface as a failure.');
+        } catch (OpenSubtitlesException $e) {
+            $this->assertStringContainsString('failed: HTTP 429', $e->getMessage());
+        }
+
+        $this->assertNull(
+            $this->privateProperty($provider, 'rateLimitedUntil'),
+            "'{$token}' is not an absolute timestamp — no rate window may latch",
+        );
+        $this->assertNull($this->privateProperty($provider, 'rateDeadlineNs'));
+
+        $this->assertSame([], $provider->searchByImdbIdRaw('tt2'), 'a rejected token must not defer the next search');
+        $this->assertCount(2, $history, 'the second search must dial, not be refused locally');
+    }
+
+    /**
+     * S-opensub-05 (M1): a quota answer whose reset_time_utc is a RELATIVE
+     * token must not latch the quota window — the download still throws the
+     * quota exception (honest answer from the API), but the NEXT download
+     * re-dials for a fresh answer instead of being refused from a phantom
+     * local window.
+     */
+    #[DataProvider('relativeResetTokenProvider')]
+    public function test_relative_reset_time_does_not_latch_the_quota_window(string $token): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+
+        $body = (string) json_encode(['remaining' => 0, 'reset_time_utc' => $token]);
+
+        $history = [];
+        $this->installFakeTransport($provider, [
+            self::response(200, $body),
+            self::response(200, $body),
+        ], $history);
+
+        $provider->onEnable($this->stubContainer());
+
+        try {
+            $provider->downloadRaw(1);
+            $this->fail('Expected the quota exhaustion to surface.');
+        } catch (OpenSubtitlesQuotaExceededException) {
+        }
+
+        $this->assertNull(
+            $this->privateProperty($provider, 'quotaBlockedUntil'),
+            "'{$token}' is not an absolute timestamp — no quota window may latch",
+        );
+        $this->assertNull($this->privateProperty($provider, 'quotaDeadlineNs'));
+        $this->assertNull($this->privateProperty($provider, 'quotaResetTimeUtc'));
+
+        try {
+            $provider->downloadRaw(2);
+            $this->fail('Expected the second quota answer to surface as well.');
+        } catch (OpenSubtitlesQuotaExceededException) {
+        }
+
+        $this->assertCount(2, $history, 'the second download must re-dial, not be refused from a phantom window');
     }
 
     public function test_quota_4xx_message_is_excerpted_at_log_and_throw_but_classified_raw(): void
