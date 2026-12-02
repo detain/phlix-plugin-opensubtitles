@@ -1458,7 +1458,7 @@ final class OpenSubtitlesProviderTest extends TestCase
             }
         }
 
-        $this->assertCount(2, $history, 'a stale (unparsable-window) reset must NOT block the network — honest retry');
+        $this->assertCount(2, $history, 'a stale (unparseable-window) reset must NOT block the network — honest retry');
     }
 
     // ---------------------------------------------------------------------
@@ -2787,7 +2787,7 @@ final class OpenSubtitlesProviderTest extends TestCase
     }
 
     /**
-     * The shared contract — and this class's own docblock — promise an IMDb id
+     * The shared contract — and this class's own docblock — promise an IMDb ID
      * "with or without the `tt` prefix". The API matches the query verbatim,
      * so a bare number must be canonicalized at the request boundary: left
      * unprefixed it silently matches nothing, and callers cache that empty
@@ -2822,7 +2822,7 @@ final class OpenSubtitlesProviderTest extends TestCase
 
     /**
      * A value that is not a digit run with an optional `tt` prefix is not an
-     * IMDb id in any spelling: it must fail loud at the plugin boundary,
+     * IMDb ID in any spelling: it must fail loud at the plugin boundary,
      * before any dial, instead of round-tripping the API as a silent-empty
      * match or an opaque 400.
      */
@@ -2843,7 +2843,7 @@ final class OpenSubtitlesProviderTest extends TestCase
         }
 
         $this->assertNotNull($thrown, "malformed id '{$input}' must throw OpenSubtitlesException");
-        $this->assertStringContainsString('Invalid IMDb id', $thrown->getMessage());
+        $this->assertStringContainsString('Invalid IMDb ID', $thrown->getMessage());
         $this->assertSame([], $history, 'a malformed id must never reach the wire');
     }
 
@@ -4586,7 +4586,7 @@ final class OpenSubtitlesProviderTest extends TestCase
         $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'parseFilename');
         $method->setAccessible(true);
 
-        // "some random filename" has no embedded IMDb id
+        // "some random filename" has no embedded IMDb ID
         $result = self::hashOf($method->invoke($provider, 'some random filename'), 'parseFilename result');
 
         $this->assertNull($result['imdb_id']);
@@ -5462,9 +5462,9 @@ final class OpenSubtitlesProviderTest extends TestCase
             'the transport fault must be warned exactly once',
         );
 
-        // Two-sided half: the unlatched transient lets the NEXT call dial
-        // login again and latch (contrast the latched confirmed rejection,
-        // which never re-dials in the cycle).
+        // Two-sided half: the cleared flag lets the NEXT call dial login
+        // again and re-set it (contrast a confirmed rejection, whose flag
+        // stays set — it never re-dials in the cycle).
         $history = [];
         $this->installFakeTransport($provider, [
             self::response(200, (string) json_encode(['token' => 'tok-after-transient'])),
@@ -6005,7 +6005,7 @@ final class OpenSubtitlesProviderTest extends TestCase
 
     /**
      * Covers filterSubtitles line 1260: when file_id is present but not an int
-     * (e.g., it's a string), the entry should be skipped.
+     * (e.g. it's a string), the entry should be skipped.
      */
     public function test_filter_subtitles_skips_files_with_non_int_file_id(): void
     {
@@ -6639,6 +6639,64 @@ final class OpenSubtitlesProviderTest extends TestCase
         $this->assertStringNotContainsString('cooperative wait ran its FULL deadline', $log);
         $this->assertStringNotContainsString('usleep() did not yield', $log);
     }
+
+    /**
+     * Prose-finality gate (finding 048): the five locked surfaces of this
+     * plugin carry exactly one winner for every spelling pair, and the
+     * login-flag prose speaks only in plain set/cleared terms. The scan
+     * list and the needle list are both pinned so this assertion cannot be
+     * silently emptied, and each needle is built by concatenation so this
+     * file's own source never holds it as a contiguous literal.
+     */
+    public function test_locked_surfaces_carry_no_retired_spellings(): void
+    {
+        $root = \dirname(__DIR__, 2);
+        $files = [
+            $root . '/src/OpenSubtitlesProvider.php',
+            $root . '/src/OpenSubtitlesException.php',
+            $root . '/tests/bootstrap.php',
+            $root . '/README.md',
+            $root . '/tests/Unit/OpenSubtitlesProviderTest.php',
+        ];
+        $needles = [
+            'lab' . 'elled',
+            'behavi' . 'our',
+            'colo' . 'ur',
+            'initiali' . 'se',
+            'unrecogni' . 'sed',
+            'pars' . 'able',
+            'IMDb' . ' id',
+            'IMDb' . '-id',
+            'e.g.' . ',',
+        ];
+
+        $this->assertCount(5, $files, 'the scan list must name every locked surface');
+        $this->assertCount(9, $needles, 'the needle list must stay pinned to the ratified winners');
+
+        $offenders = [];
+        foreach ($files as $file) {
+            if (!is_file($file)) {
+                $offenders[] = 'missing scan target: ' . $file;
+
+                continue;
+            }
+
+            $source = (string) file_get_contents($file);
+            if ($source === '') {
+                $offenders[] = 'empty scan target: ' . $file;
+
+                continue;
+            }
+
+            foreach ($needles as $needle) {
+                if (str_contains($source, $needle)) {
+                    $offenders[] = basename($file) . ' still carries the retired spelling: ' . $needle;
+                }
+            }
+        }
+
+        $this->assertSame([], $offenders, 'retired spellings resurfaced in locked prose');
+    }
 }
 /**
  * PSR-3 logger double recording every (level, message) pair.
@@ -6736,7 +6794,7 @@ final class RecordingHttpClient extends \Workerman\Http\Client
  * The vendor's ConnectionPool::delete() unsets the idle bucket keyed by
  * ($connection->address, $connection->id); AsyncTcpConnection only carries
  * address as a property set at connect time, which a constructor-skipped
- * mock never initialises. This double declares both slots as real typed
+ * mock never initializes. This double declares both slots as real typed
  * properties and counts close() calls, so the pool-side contract is
  * expressed directly instead of via dynamic writes on a mock, and the
  * close expectation survives as an explicit assertion.

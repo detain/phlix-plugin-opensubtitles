@@ -266,7 +266,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * with it every Phlix instance sharing the build — banned. The project
      * repository (issue tracker reachable by the vendor) is the stable
      * contact route; forks and derivatives MUST replace it with their own
-     * (see the README "User-Agent & ToS" section).
+     * (see the README "User-Agent & OpenSubtitles ToS" section).
      */
     private const USER_AGENT_CONTACT_URL = 'https://github.com/detain/phlix-plugin-opensubtitles';
 
@@ -448,10 +448,11 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     private ?string $sessionToken = null;
 
     /**
-     * Whether the deferred login has already been attempted this enable cycle.
-     * Prevents a failed/absent login from re-hitting the network on every call.
-     * Outcome-classified: a confirmed credential rejection stays latched, a
-     * transient failure unlatches for a retry on the next call.
+     * Whether a `/login` POST has already been attempted this enable cycle:
+     * `true` means "do not re-POST /login". Prevents a failed/absent login
+     * from re-hitting the network on every call. Outcome-classified: a
+     * transient failure clears the flag so the next call retries; only a
+     * confirmed credential rejection leaves it set for the rest of the cycle.
      */
     private bool $loginAttempted = false;
 
@@ -483,7 +484,8 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     /**
      * Remaining business calls that skip the login dial while the transient
      * backoff is cooling down (finding 030); counted down inside
-     * {@see ensureConnected()} WITHOUT latching, so recovery is automatic.
+     * {@see ensureConnected()} without setting the login flag, so recovery
+     * is automatic.
      */
     private int $loginBackoffRemaining = 0;
 
@@ -511,7 +513,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     /**
      * Unix timestamp until which business calls are refused locally (zero
      * network, the deferred login included) because an HTTP 429 carried a
-     * parsable, future `Retry-After` ({@see rememberRateWindow()}), clamped
+     * parseable, future `Retry-After` ({@see rememberRateWindow()}), clamped
      * to {@see MAX_LATCH_WINDOW_SEC}.
      *
      * Fed by a 429 on any API dial: the search GET, the step-1 download POST
@@ -673,7 +675,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     }
 
     /**
-     * Clear all per-session runtime state: the auth lifecycle (token, latch,
+     * Clear all per-session runtime state: the auth lifecycle (token, login flag,
      * expiry, in-flight) and the remembered budget windows. Called from
      * {@see configure()}, {@see onEnable()} and {@see onDisable()} so nothing
      * survives a reconfiguration or an enable cycle boundary.
@@ -779,7 +781,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * Loader hook called once when the plugin is disabled.
      *
      * Cleans up the session token and every other piece of per-session
-     * transient state (login latch, token expiry, quota/rate-limit windows) via
+     * transient state (login flag, token expiry, quota/rate-limit windows) via
      * {@see resetTransientState()}.
      *
      * The per-host HTTP client pool ({@see $httpClients}) is deliberately NOT
@@ -823,11 +825,11 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * Lazily authenticate with OpenSubtitles on first authenticated use.
      *
      * The deferred login runs at most once at a time (guarded by
-     * {@see $loginInFlight}) and its latch is outcome-classified: a confirmed
-     * credential rejection (4xx except 429) stays latched for the rest of the
-     * enable cycle, while transient failures (transport errors, 429, 5xx)
-     * unlatch so the next call retries — throttled to one login attempt per
-     * business call. A session token whose advertised `expires_in` deadline
+     * {@see $loginInFlight}) and the login flag is outcome-classified: a
+     * confirmed credential rejection (4xx except 429) leaves it set for the
+     * rest of the enable cycle, while transient failures (transport errors,
+     * 429, 5xx) clear it so the next call retries — throttled to one login
+     * attempt per business call. A session token whose advertised `expires_in` deadline
      * has passed is invalidated and refreshed on next use; callers arriving
      * while a login round-trip is still pumping wait for its outcome instead
      * of firing a parallel second login.
@@ -864,7 +866,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         }
 
         if ($this->loginBackoffRemaining > 0) {
-            // Transient-failure cooldown: skip this dial, keep the latch open
+            // Transient-failure cooldown: skip this dial, leave the login flag cleared
             // so the ladder counts down to an automatic retry (finding 030).
             $this->loginBackoffRemaining--;
 
@@ -875,8 +877,8 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
 
         if (($this->username === null) !== ($this->password === null)) {
             // Half-set credentials used to be silently anonymous forever.
-            // Disclose the misconfiguration once per enable cycle (the latch
-            // above keeps this from repeating) — finding 033.
+            // Disclose the misconfiguration once per enable cycle (the flag
+            // set above keeps this from repeating) — finding 033.
             $this->logger->warning(
                 'OpenSubtitles is configured with only one of username/password;'
                 . ' login cannot proceed, continuing anonymously until both are set'
@@ -1038,13 +1040,14 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *
      * Non-throwing: login is optional, so a transport or credential failure is
      * logged and the provider stays anonymous. The {@see $loginAttempted}
-     * latch is classified by outcome here — transient failures (transport,
-     * 429, 5xx, token-less 2xx) unlatch it for a retry on the next call,
-     * while a confirmed 4xx credential rejection keeps it closed.
+     * flag is outcome-classified here: `true` means "do not re-POST /login";
+     * transient failures (transport, 429, 5xx, token-less 2xx) clear it for
+     * a retry on the next call, while a confirmed 4xx credential rejection
+     * leaves it set.
      *
      * Credentials that cannot be JSON-encoded (invalid UTF-8) are refused
      * locally: no POST is made, the cause is logged without echoing either
-     * value, and the latch stays open — the API never judged them, so this is
+     * value, and the flag is cleared — the API never judged them, so this is
      * not a confirmed rejection (and the refusal costs no network). A 429's
      * `Retry-After` is remembered via {@see rememberRateWindow()} exactly as
      * on a business call, so the caller's own business dial and every later
@@ -1155,8 +1158,8 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * Strike 1 skips nothing (the next call must retry — suite-pinned), the
      * Nth strike skips the next N-1 connect attempts, capped at
      * {@see LOGIN_BACKOFF_MAX_SKIPS}. Confirmed rejections (4xx) and local
-     * configuration refusals never strike: they latch or stay silent by
-     * their own laws.
+     * configuration refusals never strike: they leave the login flag set or
+     * stay silent by their own laws.
      */
     private function noteTransientLoginFailure(): void
     {
@@ -1341,9 +1344,9 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     }
 
     /**
-     * Contract search by IMDb id (MATCH_IMDB). Does NOT consume download quota.
+     * Contract search by IMDb ID (MATCH_IMDB). Does NOT consume download quota.
      *
-     * @param string       $imdbId    IMDb id, with or without the `tt` prefix
+     * @param string       $imdbId    IMDb ID, with or without the `tt` prefix
      *                                (case-insensitive, zero-padding to at
      *                                least 7 digits is normalized for the
      *                                query; malformed ids throw instead of
@@ -1356,7 +1359,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *                                  page only — see the searchSubtitles()
      *                                  pagination law).
      *
-     * @throws OpenSubtitlesException When the IMDb id is malformed, or the
+     * @throws OpenSubtitlesException When the IMDb ID is malformed, or the
      *                                search transport/HTTP fails.
      *
      * @since 0.5.0
@@ -1368,7 +1371,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         // The API matches the query verbatim, so the documented "with or
         // without the tt prefix" acceptance is honored HERE, at the request
         // boundary: canonicalize before anything dials, and refuse a value
-        // that is not an IMDb id in any spelling rather than let it return
+        // that is not an IMDb ID in any spelling rather than let it return
         // as a legitimate-looking empty search.
         $imdbId = self::canonicalImdbId($imdbId);
 
@@ -1393,11 +1396,11 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *
      * Uses {@see SubtitleCandidate::$downloadId} (the OpenSubtitles `file_id`) to
      * run the two-step download and returns a shared {@see SubtitleFile}. THIS is
-     * the quota-consuming step: a provider quota exhaustion is surfaced as the
+     * the quota-consuming step: provider quota exhaustion is surfaced as the
      * shared {@see QuotaExceeded}, carrying the remaining allowance and reset
      * time when OpenSubtitles reports them. The returned file's `encoding`
      * claim is verified: bytes that are not valid UTF-8 fail loud rather than
-     * being labelled as such.
+     * being labeled as such.
      *
      * @param SubtitleCandidate $candidate The chosen candidate to download.
      *
@@ -1447,7 +1450,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         $releaseName = $candidate->releaseName !== '' ? $candidate->releaseName : null;
 
         // SubtitleFile carries an `encoding` claim the host trusts, so only a
-        // validated UTF-8 byte sequence may be labelled as such. Binary or
+        // validated UTF-8 byte sequence may be labeled as such. Binary or
         // foreign-encoded payloads (mis-uploads, a compressed body that
         // slipped past the `identity` request) fail loud here rather than
         // persist downstream as "UTF-8" subtitle garbage.
@@ -1476,7 +1479,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     /**
      * Low-level search for subtitles matching the given IMDb ID.
      *
-     * @param string $imdbId         IMDb ID (e.g., "tt1234567").
+     * @param string $imdbId         IMDb ID (e.g. "tt1234567").
      * @param string $language       OpenSubtitles-domain language code, sent to
      *                               the API VERBATIM. Unlike the contract search
      *                               entries, this low-level `*Raw` call does not
@@ -1678,7 +1681,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * Build the `/subtitles` query params for a filename-based search.
      *
      * A bare filename query is the weakest signal, but useful when we have
-     * neither an IMDb id nor an on-disk file to hash. When a `tt…` id is present
+     * neither an IMDb ID nor an on-disk file to hash. When a `tt…` id is present
      * in the filename it is added for a stronger match.
      *
      * @param string      $filename    Media filename.
@@ -2052,7 +2055,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             // Make the wire contract explicit: this plugin does not decode
             // Content-Encoding, and download() only asserts UTF-8 for bytes
             // it validates as text — so ask the link host for neither
-            // compression nor (by failing validation) mislabelled payloads.
+            // compression nor (by failing validation) mislabeled payloads.
             $contentResponse = $this->httpRequest('GET', $link, ['Accept-Encoding' => 'identity']);
         } catch (OpenSubtitlesException $e) {
             $this->logger->error('OpenSubtitles download failed: ' . $e->getMessage());
@@ -2325,7 +2328,8 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
                 );
             }
         } finally {
-            // Present: marked above and only ever released by its own marker.
+            // In flight: the marker armed above is always present here, and
+            // this finally is its only release.
             $remaining = $this->httpClientsInFlight[$host] - 1;
             if ($remaining > 0) {
                 $this->httpClientsInFlight[$host] = $remaining;
@@ -2433,8 +2437,9 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     /**
      * True when `$url` names a host inside the OpenSubtitles download-link
      * trust domain ({@see DOWNLOAD_LINK_TRUST_DOMAINS}) on the canonical HTTPS
-     * port. The boundary match (`$host === $domain || '.' . $domain` suffix)
-     * refuses look-alike hosts such as `opensubtitles.com.attacker.example`
+     * port. The boundary match accepts a host only when it equals a trusted
+     * domain or carries it as a dot-prefixed suffix, which refuses
+     * look-alike hosts such as `opensubtitles.com.attacker.example`
      * and `evil-opensubtitles.com`; an explicit port other than 443 would
      * dial the trusted name's TLS origin on an attacker-chosen service port,
      * so only the default port (or none) is accepted.
@@ -2540,7 +2545,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     /**
      * Remember a server-imposed HTTP 429 `Retry-After` window (delta-seconds
      * or HTTP-date) so subsequent calls refuse locally until it passes. A
-     * missing or unparsable header latches nothing — honest: without a
+     * missing or unparseable header latches nothing — honest: without a
      * promised window the next call goes to the network as it always has.
      * A window beyond {@see MAX_LATCH_WINDOW_SEC} is clamped to it
      * ({@see clampLatchHorizon()}), so one hostile 429 cannot park the
@@ -2884,7 +2889,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * Remember an exhausted download window (`remaining: 0` with a concrete
      * future `reset_time_utc`) so the caller's file loop cannot storm the
      * quota-consuming step-1 POST inside a window the API already declared
-     * dead. A missing, unparsable, or past reset advertises no trustworthy
+     * dead. A missing, unparseable, or past reset advertises no trustworthy
      * window: nothing latches, the next call re-dials and takes its honest
      * answer from the API. A reset beyond {@see MAX_LATCH_WINDOW_SEC} is
      * clamped to it ({@see clampLatchHorizon()}). The remembered context is
@@ -3245,7 +3250,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     /**
      * Extract the channels a filename search can actually use.
      *
-     * Only the embedded IMDb id is consumed downstream — the search query
+     * Only the embedded IMDb ID is consumed downstream — the search query
      * itself is the bare pathinfo filename ({@see filenameQueryParams()}) and
      * the moviehash channel is populated from release metadata, never from a
      * filename guess. The former title/year extraction was therefore dead
@@ -3423,14 +3428,14 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
 
     /**
      * Normalize a raw `feature_details.imdb_id` value to this codebase's
-     * `tt`-prefixed IMDb id string convention.
+     * `tt`-prefixed IMDb ID string convention.
      *
      * The real API returns `imdb_id` as a JSON NUMBER (e.g. `133093` for
      * `tt0133093`); it is re-padded to at least 7 digits and `tt`-prefixed.
      *
      * @param mixed $rawImdbId Raw `feature_details.imdb_id` value from the API.
      *
-     * @return string|null `tt`-prefixed IMDb id (e.g. "tt1234567"), or null.
+     * @return string|null `tt`-prefixed IMDb ID (e.g. "tt1234567"), or null.
      *
      * @since 0.3.1
      */
@@ -3450,7 +3455,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     }
 
     /**
-     * The single IMDb-id padding rule — digits in, `tt` + at least 7 digits
+     * The single IMDb ID padding rule — digits in, `tt` + at least 7 digits
      * out — shared by the request boundary ({@see canonicalImdbId()}) and
      * the response parser ({@see normalizeImdbId()}).
      */
@@ -3460,7 +3465,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     }
 
     /**
-     * Canonicalize a caller-supplied IMDb id to the API query form: a digit
+     * Canonicalize a caller-supplied IMDb ID to the API query form: a digit
      * run with an optional `tt` prefix (either case), zero-padded to at
      * least 7 digits. Request-boundary twin of {@see normalizeImdbId()} —
      * that one soft-parses the API's own values (null on non-numeric),
@@ -3482,7 +3487,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         }
 
         throw new OpenSubtitlesException(
-            "Invalid IMDb id '" . self::safeMessageExcerpt($imdbId) . "': expected digits with an optional "
+            "Invalid IMDb ID '" . self::safeMessageExcerpt($imdbId) . "': expected digits with an optional "
             . "'tt' prefix (e.g. '133093' or 'tt0133093')",
         );
     }
@@ -3491,7 +3496,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * Bound and flatten caller- or provider-supplied text before interpolating
      * it into a log line or exception message. The provider's failures are
      * logged verbatim and hosts render them further, so a crafted value (a
-     * caller's IMDb id, an API `message` / `reset_time_utc`) must not forge
+     * caller's IMDb ID, an API `message` / `reset_time_utc`) must not forge
      * extra log lines through embedded newlines (or any control/whitespace
      * run) and must not pad the message to unbounded length.
      *

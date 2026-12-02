@@ -20,7 +20,8 @@ namespace Phlix\PluginOpenSubtitles;
 class OpenSubtitlesException extends \RuntimeException
 {
     /**
-     * Constructs the exception with a message and optional code and previous exception.
+     * Constructs the exception with a message, an optional code, and an
+     * optional previous exception.
      *
      * @param string          $message  The exception message.
      * @param int             $code     The exception code (defaults to 0).
