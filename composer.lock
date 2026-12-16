@@ -4,20 +4,20 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "b1514e2cbfa1e6ef283921221ea9cb7a",
+    "content-hash": "ae8d9f38914a558fbab533aa3049fd53",
     "packages": [
         {
             "name": "detain/phlix-shared",
-            "version": "v0.55.1",
+            "version": "v0.60.0",
             "source": {
                 "type": "git",
                 "url": "https://github.com/detain/phlix-shared.git",
-                "reference": "eba4a2167021f40fd26e60a92994775ce018a27d"
+                "reference": "c61cdd1d905c171dc9e107fa2996b90fa5b53b5d"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/detain/phlix-shared/zipball/eba4a2167021f40fd26e60a92994775ce018a27d",
-                "reference": "eba4a2167021f40fd26e60a92994775ce018a27d",
+                "url": "https://api.github.com/repos/detain/phlix-shared/zipball/c61cdd1d905c171dc9e107fa2996b90fa5b53b5d",
+                "reference": "c61cdd1d905c171dc9e107fa2996b90fa5b53b5d",
                 "shasum": ""
             },
             "require": {
@@ -29,13 +29,15 @@
             },
             "require-dev": {
                 "ext-curl": "*",
-                "phpstan/phpstan": "^2.0",
-                "phpunit/phpunit": "^10.0",
-                "squizlabs/php_codesniffer": "^3.10",
-                "vimeo/psalm": "^5.0"
+                "phpstan/phpstan": "^2.3",
+                "phpunit/phpunit": "^12.5",
+                "squizlabs/php_codesniffer": "^4.0",
+                "vimeo/psalm": "^6.5"
             },
             "suggest": {
                 "ext-curl": "Required only for the bundled blocking Arr\\Transport\\CurlArrTransport (CLI/test use). Event-loop (Workerman/Webman) consumers should inject an async ArrTransportInterface instead and do not need ext-curl.",
+                "ext-pdo": "The Database\\ transaction-mutex machine throws PDOException for catch-shape parity with the estate connections it was extracted from; the class itself performs no I/O, so the extension is only needed by consumers catching its refusals with the MySQL layer.",
+                "ext-sodium": "Required by Security\\Ed25519Pem to expand an RFC 8410 PKCS#8 Ed25519 seed into its 64-byte libsodium secret key (the native ED25519 PRIVATE KEY dialect and extractSeedFromPkcs8() work without it), and by Security\\SodiumTokenCipher to construct or derive a cipher at all — an extension-less runtime gets a named RuntimeException from the guarded seams and an honest null from fromConfig() (once-per-worker PLAINTEXT-degrade warning), never a fatal undefined-function error.",
                 "workerman/http-client": "Event-loop (Workerman/Webman) consumers should inject a workerman/http-client-backed Arr\\Transport\\ArrTransportInterface so *arr API calls do not block the worker; the bundled CurlArrTransport is blocking and for CLI/test only."
             },
             "type": "library",
@@ -89,10 +91,10 @@
             ],
             "description": "Shared interfaces, DTOs, event names, and protocol types used by both phlix-server and phlix-hub. Composer-installable, PHP 8.3+, zero I/O by charter — bundled I/O is confined to the Arr/ namespace: the blocking CurlArrTransport default (CLI/test posture) and TrashGuidesProvider's own blocking stream fetches (no transport seam there); event-loop consumers should inject an async ArrTransportInterface unless their runtime hooks curl (phlix-hub's S425 position).",
             "support": {
-                "source": "https://github.com/detain/phlix-shared/tree/v0.55.1",
+                "source": "https://github.com/detain/phlix-shared/tree/v0.60.0",
                 "issues": "https://github.com/detain/phlix-shared/issues"
             },
-            "time": "2026-11-13T04:40:36+00:00"
+            "time": "2026-12-11T00:08:02+00:00"
         },
         {
             "name": "psr/clock",
