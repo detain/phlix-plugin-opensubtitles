@@ -2106,13 +2106,18 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
 
         // The DTO fields below share the exception path's single-line
         // discipline (finding 007): control bytes scrubbed, size bounded,
-        // absent-or-nothing reads as the fallback. The basename conversion
-        // stays in safeFilename() when the SubtitleFile is composed — the
-        // raw pass-through here must never smuggle forged log lines or
-        // unbounded names onto the DTO.
+        // absent-or-nothing reads as the fallback. Finding 011 adds the base
+        // name reduction here too: the reported name is the same first moves
+        // safeFilename() applies (trim, basename, then the separator strip),
+        // so a provider-supplied path never reaches the public API as a path
+        // and the downstream conversion stays idempotent — it re-reads an
+        // already-base name unchanged. The raw pass-through must never
+        // smuggle forged log lines, traversal components or unbounded names
+        // onto the DTO.
         $fileName = "subtitle.{$this->format}";
         if (is_string($data['file_name'] ?? null)) {
-            $reported = self::capFilenameBytes(self::scrubControlChars($data['file_name']));
+            $base = str_replace(['/', '\\'], '', basename(trim($data['file_name'])));
+            $reported = self::capFilenameBytes(self::scrubControlChars($base));
             if ($reported !== '') {
                 $fileName = $reported;
             }

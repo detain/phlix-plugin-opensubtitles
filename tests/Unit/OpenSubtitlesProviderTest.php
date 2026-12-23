@@ -3948,6 +3948,45 @@ final class OpenSubtitlesProviderTest extends TestCase
         }
     }
 
+    #[DataProvider('rawFileNameTraversalProvider')]
+    public function test_download_raw_reduces_file_name_to_base_name(string $reported, string $expected): void
+    {
+        // Finding 011: the raw DTO must never carry a provider-supplied path
+        // onto the public API. downloadRaw applies the same first moves
+        // safeFilename() does (trim, basename, separator strip), so a hostile
+        // name lands here already reduced and the downstream conversion is
+        // idempotent — it re-reads the same base name unchanged.
+        $link = 'https://dl.opensubtitles.org/download/src/upload/12345.srt';
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $history = [];
+        $this->installFakeTransport($provider, [
+            self::response(200, (string) json_encode(['link' => $link, 'file_name' => $reported])),
+            self::response(200, "1\n00:00:01,000 --> 00:00:02,000\nHi.\n"),
+        ], $history);
+        $provider->onEnable($this->stubContainer());
+
+        $raw = $provider->downloadRaw(998877);
+
+        $this->assertSame($expected, $raw->fileName);
+        $this->assertStringNotContainsString('/', $raw->fileName);
+        $this->assertStringNotContainsString('\\', $raw->fileName);
+    }
+
+    /** @return array<string, array{0: string, 1: string}> */
+    public static function rawFileNameTraversalProvider(): array
+    {
+        return [
+            'unix parent traversal' => ['../../x.srt', 'x.srt'],
+            'etc traversal' => ['../../etc/evil.srt', 'evil.srt'],
+            'absolute unix path' => ['/etc/passwd.srt', 'passwd.srt'],
+            'nested unix dirs' => ['a/b/c/movie.srt', 'movie.srt'],
+            'trailing directory' => ['movie.srt/', 'movie.srt'],
+            'leading and trailing space' => ['  padded.srt  ', 'padded.srt'],
+            'clean base name unchanged' => ['Movie.2019.en.srt', 'Movie.2019.en.srt'],
+            'backslash separators stripped' => ['sub\\dir\\movie.srt', 'subdirmovie.srt'],
+        ];
+    }
+
     public function test_download_raw_bounds_oversized_metadata_fields(): void
     {
         // The provider's own quota/reset prose and reported filename have no

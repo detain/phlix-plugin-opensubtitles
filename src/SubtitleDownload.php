@@ -28,7 +28,9 @@ final class SubtitleDownload
      * @param non-empty-string $format             Subtitle format this download was requested
      *        in — one of the provider's whitelisted values (srt, ass, vtt); the vendor
      *        applies any conversion server-side via `sub_format`.
-     * @param string           $fileName           Original filename from the provider.
+     * @param string           $fileName           Sanitized filename from the provider: base
+     *        name only (directory components removed), control bytes scrubbed and bounded in
+     *        size by {@see OpenSubtitlesProvider::downloadRaw()}.
      * @param int|null         $requestsUsed       Download requests counted so far in the current
      *        quota window (API field `requests`), or null if the provider didn't report it.
      * @param int|null         $downloadsRemaining Downloads remaining in the current quota window
