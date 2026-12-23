@@ -4328,14 +4328,23 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     }
 
     /**
-     * Redact credentials from var_dump()-style output.
+     * Redact credentials from var_dump()/print_r() output only.
      *
-     * PHP hands debug printing to this hook instead of exposing private
-     * state: the consumer key, username, password, session token and the
-     * cached per-host HTTP clients (their option arrays carry the auth
-     * headers) collapse to a placeholder; non-sensitive configuration
-     * stays visible. Guards against a stray var_dump of the provider (or a
-     * debug_backtrace in an exception) leaking live credentials into logs.
+     * PHP consults this hook when an object is debug-printed — var_dump()
+     * and print_r(), including the provider instances carried in
+     * debug_backtrace()/exception arguments once something prints them
+     * through one of those two. There the consumer key, username,
+     * password, session token and the cached per-host HTTP clients (their
+     * option arrays carry the auth headers) collapse to a placeholder;
+     * non-sensitive configuration stays visible. That is the whole guard:
+     * it stops a stray var_dump/print_r of the provider leaking live
+     * credentials into logs.
+     *
+     * The envelope is stated narrowly on purpose. serialize(),
+     * var_export() and an (array) cast never consult this hook and expose
+     * the real private state (verified on PHP 8.3), and no magic method
+     * can close the (array) cast — so credentials must never be handed to
+     * those channels, and this class makes no blanket-redaction claim.
      *
      * @return array<string, mixed>
      *

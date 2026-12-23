@@ -7302,6 +7302,65 @@ final class OpenSubtitlesProviderTest extends TestCase
         $this->assertStringNotContainsString(self::TEST_API_KEY, var_export($visible, true));
     }
 
+    /**
+     * S-oss-029 (finding opensubtitles-033): pin the __debugInfo() envelope
+     * in code. The hook guards var_dump()/print_r() and nothing else —
+     * serialize(), var_export() and the (array) cast never consult it and
+     * still expose the raw private state, exactly as the narrowed docblock
+     * now states. If a future change adds a __serialize() redaction, the
+     * bypass assertions flip and the docblock must be updated with it.
+     */
+    public function test_debug_info_envelope_covers_only_var_dump_and_print_r(): void
+    {
+        $provider = new OpenSubtitlesProvider(
+            apiKey: self::TEST_API_KEY,
+            username: 'subscriber-name',
+            password: 'subscriber-password',
+        );
+
+        // Simulate a live session without touching the network.
+        $token = new \ReflectionProperty(OpenSubtitlesProvider::class, 'sessionToken');
+        $token->setAccessible(true);
+        $token->setValue($provider, 'live-session-token');
+
+        $clients = new \ReflectionProperty(OpenSubtitlesProvider::class, 'httpClients');
+        $clients->setAccessible(true);
+        $clients->setValue($provider, ['api.opensubtitles.com' => ['Authorization' => 'Bearer live-session-token']]);
+
+        $secrets = [self::TEST_API_KEY, 'subscriber-password', 'live-session-token'];
+
+        // The two guarded channels show the redacted envelope, no secrets.
+        \ob_start();
+        \var_dump($provider);
+        $guarded = ['var_dump()' => (string) \ob_get_clean()];
+        \ob_start();
+        \print_r($provider);
+        $guarded['print_r()'] = (string) \ob_get_clean();
+
+        foreach ($guarded as $channel => $out) {
+            $this->assertStringContainsString('[redacted]', $out, $channel . ' must route through __debugInfo().');
+            foreach ($secrets as $secret) {
+                $this->assertStringNotContainsString($secret, $out, $channel . ' must not surface a live credential.');
+            }
+        }
+
+        // The three unguarded channels bypass the hook: the raw secret must
+        // appear and no placeholder, pinning the documented gap so the
+        // docblock's narrow claim ("var_dump()/print_r() only") stays true.
+        $bypassed = [
+            'serialize()' => \serialize($provider),
+            'var_export()' => \var_export($provider, true),
+            '(array) cast' => \var_export((array) $provider, true),
+        ];
+
+        foreach ($bypassed as $channel => $out) {
+            $this->assertStringNotContainsString('[redacted]', $out, $channel . ' must not consult __debugInfo() — the docblock claims no coverage here.');
+            foreach ($secrets as $secret) {
+                $this->assertStringContainsString($secret, $out, $channel . ' bypasses the hook: the raw credential must appear, pinning the documented gap.');
+            }
+        }
+    }
+
     // ---------------------------------------------------------------------
     // S-opensub-12 (finding phlix-opensubtitles-005): cooperative-host
     // detection. A wait loop that starves its whole deadline renders ONE
