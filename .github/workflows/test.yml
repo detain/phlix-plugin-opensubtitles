@@ -17,7 +17,10 @@ jobs:
     runs-on: ubuntu-26.04
     strategy:
       matrix:
-        php: ['8.3', '8.4']
+        # composer.json requires php >=8.3 with no upper bound, so 8.5 is
+        # supported code and must be exercised: anidb, omdb, musicbrainz and
+        # trakt already run this leg.
+        php: ['8.3', '8.4', '8.5']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
