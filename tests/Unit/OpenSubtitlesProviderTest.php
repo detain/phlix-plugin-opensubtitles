@@ -6992,27 +6992,44 @@ final class OpenSubtitlesProviderTest extends TestCase
         $this->assertSame('2', $results[0]['id']);
     }
 
+    /**
+     * Findings phlix-opensubtitles-056/057: the malformed-manifest arm runs
+     * through the $manifestPathOverride seam pointed at a /tmp fixture — the
+     * repo's own tracked plugin.json is never written, so a hard death
+     * mid-window cannot leave the checkout corrupt — and inside the window
+     * the sentinel itself is asserted: pluginVersion() must return 'unknown'
+     * AND the captured wire User-Agent must carry it, not merely that the
+     * request survived. Two-sided restore pin: the seam is null before
+     * arming (the production default) and null again after release.
+     */
     public function test_plugin_version_returns_unknown_on_malformed_json(): void
     {
-        // Temporarily replace plugin.json with malformed content
-        $manifestPath = dirname(__DIR__, 2) . '/plugin.json';
-        $backupPath = $manifestPath . '.bak';
+        $fixturePath = tempnam(sys_get_temp_dir(), 'oss-malformed-');
+        $this->assertIsString($fixturePath);
+        file_put_contents($fixturePath, '{ invalid json }');
 
-        // Backup original
-        $originalContent = file_get_contents($manifestPath);
-        file_put_contents($backupPath, $originalContent);
+        $seam = new \ReflectionProperty(OpenSubtitlesProvider::class, 'manifestPathOverride');
+        $seam->setAccessible(true);
+        $this->assertNull(
+            $seam->getValue(),
+            'the manifest-path seam must default to null so production reads the tracked manifest',
+        );
 
-        $prop = new \ReflectionProperty(OpenSubtitlesProvider::class, 'cachedPluginVersion');
-        $prop->setAccessible(true);
+        $cached = new \ReflectionProperty(OpenSubtitlesProvider::class, 'cachedPluginVersion');
+        $cached->setAccessible(true);
+        $pluginVersion = new \ReflectionMethod(OpenSubtitlesProvider::class, 'pluginVersion');
+        $pluginVersion->setAccessible(true);
 
         try {
-            // Write malformed JSON
-            file_put_contents($manifestPath, '{ invalid json }');
+            $cached->setValue(null, null);
+            $seam->setValue(null, $fixturePath);
 
-            // Clear the cached version so the malformed manifest is read now.
-            $prop->setValue(null, null);
+            $this->assertSame(
+                'unknown',
+                $pluginVersion->invoke(null),
+                "a malformed manifest must degrade to the 'unknown' sentinel",
+            );
 
-            // Now create a provider and call pluginVersion via searchByPath
             $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
             $history = [];
             $this->installFakeTransport($provider, [self::response(200, '{"data":[]}')], $history);
@@ -7022,13 +7039,23 @@ final class OpenSubtitlesProviderTest extends TestCase
 
             // If we get here without exception, the malformed json was handled gracefully
             $this->assertCount(1, $history);
+            $this->assertSame(
+                'Phlix-Plugin-OpenSubtitles/unknown (+https://github.com/detain/phlix-plugin-opensubtitles)',
+                $history[0]['headers']['User-Agent'],
+                'the wire UA must carry the sentinel while the manifest is malformed — degraded identity stays visible on the wire',
+            );
         } finally {
-            // Restore original
-            file_put_contents($manifestPath, $originalContent);
-            unlink($backupPath);
-
-            // Clear cache again for other tests
-            $prop->setValue(null, null);
+            $seam->setValue(null, null);
+            $cached->setValue(null, null);
+            $this->assertNull(
+                $seam->getValue(),
+                'the seam must be released so the next reader gets the real manifest',
+            );
+            $this->assertNull(
+                $cached->getValue(),
+                "the sentinel must never leak out of the window memoized — 'unknown' is not a cacheable fact",
+            );
+            @unlink($fixturePath);
         }
     }
 
@@ -7099,17 +7126,33 @@ final class OpenSubtitlesProviderTest extends TestCase
      * as garbage is also a failure verdict, and a plugin updated in place can
      * go malformed-then-well-formed. Only a resolved version is worth
      * caching, so this arm re-attempts too.
+     *
+     * Findings phlix-opensubtitles-056/057 pin the HOW: both states live in a
+     * /tmp fixture reached through the $manifestPathOverride seam — the
+     * tracked plugin.json is read but never written — and the seam carries a
+     * two-sided restore pin (null before arming, null after release, with the
+     * post-release call proving production reads the real manifest again).
      */
     public function test_plugin_version_malformed_manifest_is_not_memoized(): void
     {
-        $manifestPath = dirname(__DIR__, 2) . '/plugin.json';
-        $originalContent = file_get_contents($manifestPath);
+        $realManifestPath = dirname(__DIR__, 2) . '/plugin.json';
+        $originalContent = file_get_contents($realManifestPath);
         $this->assertIsString($originalContent);
 
         /** @var array<string, mixed> $manifest */
         $manifest = json_decode($originalContent, true);
         $manifestVersion = $manifest['version'];
         $this->assertIsString($manifestVersion);
+
+        $fixturePath = tempnam(sys_get_temp_dir(), 'oss-malformed-');
+        $this->assertIsString($fixturePath);
+
+        $seam = new \ReflectionProperty(OpenSubtitlesProvider::class, 'manifestPathOverride');
+        $seam->setAccessible(true);
+        $this->assertNull(
+            $seam->getValue(),
+            'the manifest-path seam must default to null so production reads the tracked manifest',
+        );
 
         $cached = new \ReflectionProperty(OpenSubtitlesProvider::class, 'cachedPluginVersion');
         $cached->setAccessible(true);
@@ -7118,7 +7161,9 @@ final class OpenSubtitlesProviderTest extends TestCase
 
         try {
             $cached->setValue(null, null);
-            file_put_contents($manifestPath, '{ invalid json }');
+            $seam->setValue(null, $fixturePath);
+
+            file_put_contents($fixturePath, '{ invalid json }');
 
             $this->assertSame('unknown', $pluginVersion->invoke(null));
             $this->assertNull(
@@ -7126,16 +7171,31 @@ final class OpenSubtitlesProviderTest extends TestCase
                 'a malformed manifest is a failure verdict and must not be memoized',
             );
 
-            file_put_contents($manifestPath, $originalContent);
+            file_put_contents($fixturePath, $originalContent);
 
             $this->assertSame(
                 $manifestVersion,
                 $pluginVersion->invoke(null),
                 'once the manifest parses, the same call reports the real version',
             );
-        } finally {
-            file_put_contents($manifestPath, $originalContent);
+
+            // Restore pin, second side: release the seam and the next read
+            // must come from the tracked manifest again.
+            $seam->setValue(null, null);
             $cached->setValue(null, null);
+            $this->assertSame(
+                $manifestVersion,
+                $pluginVersion->invoke(null),
+                'after the seam is released, pluginVersion() reads the real manifest again',
+            );
+        } finally {
+            $seam->setValue(null, null);
+            $cached->setValue(null, null);
+            $this->assertNull(
+                $seam->getValue(),
+                'the seam must be released so the next reader gets the real manifest',
+            );
+            @unlink($fixturePath);
         }
     }
 

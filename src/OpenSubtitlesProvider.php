@@ -709,6 +709,19 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     private static ?string $cachedPluginVersion = null;
 
     /**
+     * Test seam replacing the manifest path read by
+     * {@see self::pluginVersion()}: a string path is read instead of the
+     * tracked `plugin.json`; null — the production default — keeps the real
+     * read. The malformed-manifest pins inject a /tmp fixture through this
+     * seam so no test ever writes to the repo's own tracked manifest
+     * (findings phlix-opensubtitles-056/057). Same shape as
+     * {@see $cooperativeYieldProbe}: deliberately left untyped — the only
+     * writer is reflection, invisible to static analysis — and consumed
+     * through the is_string narrowing in {@see self::pluginVersion()}.
+     */
+    private static mixed $manifestPathOverride = null;
+
+    /**
      * Per-path memo of computed moviehashes, validated against the fstat
      * stamp of the open handle on every call (see
      * {@see self::computeMovieHashAndSize()}). Bounded by
@@ -897,7 +910,10 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             return self::$cachedPluginVersion;
         }
 
-        $manifestPath = dirname(__DIR__) . '/plugin.json';
+        $override = self::$manifestPathOverride;
+        $manifestPath = is_string($override)
+            ? $override
+            : dirname(__DIR__) . '/plugin.json';
         $version = 'unknown';
 
         if (is_readable($manifestPath)) {
