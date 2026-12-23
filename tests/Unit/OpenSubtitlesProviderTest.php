@@ -6524,6 +6524,21 @@ final class OpenSubtitlesProviderTest extends TestCase
             // Clear any stat cache
             clearstatcache(true, $file);
 
+            // finding opensubtitles-060: an euid of 0 (root) bypasses the mode
+            // bits outright, so chmod 0 does not make the file unreadable and
+            // the empty-hash assertion below would redden for environmental
+            // reasons. Probe with file_get_contents: if the read still
+            // succeeds, the kernel is not honouring the mode bits for this
+            // euid — skip instead of asserting. A non-root run cannot read
+            // the file, the probe fails, and the assertion executes.
+            $probe = @file_get_contents($file, false, null, 0, 1);
+            if (is_string($probe)) {
+                $this->markTestSkipped(
+                    'euid ' . posix_geteuid() . ' bypasses chmod mode bits'
+                    . ' — an unreadable-file probe cannot be constructed here.'
+                );
+            }
+
             // Should return empty string for unreadable file
             $this->assertSame('', OpenSubtitlesProvider::computeMovieHash($file));
         } finally {
