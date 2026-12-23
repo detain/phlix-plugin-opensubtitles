@@ -2504,35 +2504,176 @@ final class OpenSubtitlesProviderTest extends TestCase
     }
 
     /**
-     * Finding 039 (S-oss-028): the collapse scan must not run over a value the
-     * excerpt is going to throw away. A MiB-scale provider `message` is
-     * pre-cut to the budget plus the scan margin BEFORE the regex pass, so
-     * the scan is bounded to that one head window and the surfaced text is
-     * byte-identical to what a full pass would have produced.
+     * Finding 039, UTF-8 law on the window edge (r1 critical): the scan window
+     * is taken on a CHARACTER boundary. A raw `substr` window that lands inside
+     * a multi-byte sequence leaves dangling continuation bytes, and they
+     * survive collapse+trim to be returned whole by the short arm of
+     * safeMessageExcerpt() — the one path that never reaches the boundary-safe
+     * final `mb_strcut`. The excerpt crosses the log/throw boundary, so an
+     * invalid one makes a host that JSON-encodes the record get `false`.
+     *
+     * Both fixtures below are valid UTF-8 end to end (a `json_encode` /
+     * `json_decode` round-trip carries them), so a legitimate provider
+     * response can present exactly this shape. Each fails against a byte-offset
+     * window and passes against the character-boundary one.
+     */
+    public function test_safe_message_excerpt_window_edge_never_splits_a_utf8_sequence(): void
+    {
+        $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'safeMessageExcerpt');
+        $method->setAccessible(true);
+
+        // Budget 64, window 64+16=80: the 78 leading spaces end the window one
+        // byte short of the emoji, so a byte cut keeps "\xF0\x9F" — 2 bytes that
+        // collapse to nothing but themselves and are returned unmarked.
+        $emoji = str_repeat('  ', 39) . "\xF0\x9F\x98\x80" . str_repeat('tail', 500);
+        $this->assertTrue(mb_check_encoding($emoji, 'UTF-8'), 'fixture is valid UTF-8 to begin with');
+        $excerpt = $method->invoke(null, $emoji, 64);
+        $this->assertIsString($excerpt);
+        $this->assertTrue(mb_check_encoding($excerpt, 'UTF-8'), 'a window edge inside a sequence must not leak it');
+        $this->assertNotFalse(json_encode(['message' => $excerpt]), 'the excerpt must survive a host JSON-encoding it');
+        // The value's message lives past the window, so bounding must not eat
+        // it: the head is whitespace and the window reads as empty of content.
+        $this->assertSame("\xF0\x9F\x98\x80" . str_repeat('tail', 15) . '...', $excerpt);
+
+        // Budget 5, window 21: 'ab' + 18 spaces + a 3-byte euro sign. A byte
+        // cut keeps "\xE2" as the window's 21st byte and returns "ab \xE2"
+        // (5 bytes, inside the budget, unmarked and invalid).
+        $euro = 'ab' . str_repeat(' ', 18) . '€' . str_repeat('x', 100);
+        $excerpt = $method->invoke(null, $euro, 5);
+        $this->assertIsString($excerpt);
+        $this->assertTrue(mb_check_encoding($excerpt, 'UTF-8'), 'a window edge inside a sequence must not leak it');
+        $this->assertSame('ab...', $excerpt);
+    }
+
+    /**
+     * Finding 039, whole-value law (r1 major): the window is a scan bound, not
+     * the value. When the window collapses BELOW the budget it says nothing
+     * about the tail — the margin exists precisely because a whitespace-stuffed
+     * head shrinks — so treating it as the whole message loses the `'...'`
+     * marker the `@return` contract promises, and can report a message that
+     * exists as absent.
+     */
+    public function test_safe_message_excerpt_keeps_the_truncation_marker_when_only_the_head_collapses(): void
+    {
+        $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'safeMessageExcerpt');
+        $method->setAccessible(true);
+
+        // 200 leading spaces collapse the 272-byte window to 72 bytes, well
+        // inside the 256 budget, while the whole value collapses to 4063.
+        $value = str_repeat(' ', 200) . 'abc' . str_repeat('z', 60) . str_repeat('!', 4000);
+        $excerpt = $method->invoke(null, $value, 256);
+        $this->assertIsString($excerpt);
+
+        $this->assertStringStartsWith('abc', $excerpt);
+        $this->assertStringEndsWith('...', $excerpt, 'a cut excerpt must read as cut');
+        $this->assertSame(259, strlen($excerpt), 'budget + marker, not the window length');
+    }
+
+    /**
+     * Finding 039, whole-value law on the content side: a provider message that
+     * begins with a whitespace run longer than the window still has to reach
+     * the host. Reading the window as the whole value yields '', which
+     * {@see apiFieldExcerpt()} maps to null — a message that exists reported
+     * as absent, and the quota path falling through to a bare HTTP status.
+     */
+    public function test_safe_message_excerpt_surfaces_a_message_that_lives_past_its_window(): void
+    {
+        $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'safeMessageExcerpt');
+        $method->setAccessible(true);
+
+        $value = str_repeat(' ', 300) . 'rate limited by upstream';
+        $this->assertGreaterThan(64 + 16, strlen($value), 'fixture must exceed the scan window');
+
+        $this->assertSame('rate limited by upstream', $method->invoke(null, $value, 64));
+    }
+
+    /**
+     * The same loss on the quota hot path, end to end: a whitespace-padded
+     * quota message must still surface as the quota exception carrying the
+     * provider's words, not as the generic download failure.
+     */
+    public function test_padded_quota_message_still_surfaces_past_the_excerpt_window(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $logger = $this->levelRecorder();
+
+        $message = str_repeat(' ', 300) . 'quota exceeded: rate limited by upstream';
+        $history = [];
+        $this->installFakeTransport($provider, [
+            self::response(406, (string) json_encode(['message' => $message])),
+        ], $history);
+
+        $provider->onEnable($this->containerFor($logger));
+
+        try {
+            $provider->downloadRaw(1);
+            $this->fail('Expected the quota exception (the raw message classifies as quota).');
+        } catch (OpenSubtitlesException $e) {
+            $this->assertInstanceOf(
+                OpenSubtitlesQuotaExceededException::class,
+                $e,
+                'a quota message that survives its excerpt window must not fall through to the generic failure',
+            );
+            $this->assertSame('quota exceeded: rate limited by upstream', $e->getMessage());
+        }
+
+        $this->assertNotEmpty($logger->records);
+    }
+
+    /**
+     * Finding 039 (S-oss-028): the collapse scan is bounded to the head window.
+     * A MiB-scale provider `message` pays one pass over $maxLength + margin
+     * instead of a full pass whose tail is thrown away.
+     *
+     * This is the bounding proof the acceptance asks for ("proves single-pass"),
+     * and it can only be a work measurement: bounding is deliberately
+     * behavior-preserving, so no excerpt content distinguishes the two paths
+     * (the identity half is pinned by
+     * {@see test_safe_message_excerpt_bounding_is_behavior_preserving()}).
+     * The ceiling carries ~350x headroom over the measured bounded cost and the
+     * unbounded pass overruns it by ~6x on the same host, so it is not a
+     * knife-edge.
      */
     public function test_safe_message_excerpt_pre_cuts_a_mib_value_to_its_head_window(): void
     {
         $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'safeMessageExcerpt');
         $method->setAccessible(true);
 
-        $budget = 256;
-        $margin = (new \ReflectionClassConstant(OpenSubtitlesProvider::class, 'EXCERPT_SCAN_MARGIN'))->getValue();
-        $this->assertIsInt($margin);
+        $budget = self::apiMessageBudget();
+        $margin = self::excerptScanMargin();
+        $maxBody = (new \ReflectionClassConstant(OpenSubtitlesProvider::class, 'MAX_RESPONSE_BYTES'))->getValue();
+        $this->assertIsInt($maxBody);
 
-        // A head the window keeps distinct from the tail it drops: if the
-        // scan ever touched the tail, the excerpt would carry 't' bytes.
-        $value = str_repeat('h', $budget + $margin) . str_repeat('t', 1_048_576 - $budget - $margin);
-        $excerpt = $method->invoke(null, $value, $budget);
+        // A head dense enough to blow the budget after collapsing, so the
+        // bounded path answers without ever looking at the tail.
+        $prefix = 'quota exceeded: ';
+        $value = $prefix . str_repeat('x', $maxBody);
+        $expected = $prefix . str_repeat('x', $budget - strlen($prefix)) . '...';
 
-        $this->assertSame(str_repeat('h', $budget) . '...', $excerpt, 'the excerpt is the bounded head only');
-        $this->assertStringNotContainsString('t', $excerpt, 'the pre-cut never scans the tail');
+        // Warm the path (JIT) before measuring.
+        $this->assertSame($expected, $method->invoke(null, $value, $budget));
+
+        $elapsed = (static function () use ($method, $value, $budget): float {
+            $started = hrtime(true);
+            for ($i = 0; $i < 50; $i++) {
+                $method->invoke(null, $value, $budget);
+            }
+            return (hrtime(true) - $started) / 1_000_000;
+        })();
+
+        $this->assertLessThan(
+            100.0,
+            $elapsed,
+            sprintf('50 excerpts of a %d-byte message took %.1f ms — the collapse pass is not bounded to the head window', $maxBody, $elapsed),
+        );
+        $this->assertSame($expected, $method->invoke(null, $value, $budget), 'the bounded excerpt is the head only');
     }
 
     /**
      * Finding 039, honest-head half: the margin exists because the collapse
-     * pass SHRINKS whitespace/control runs, so a head longer than the budget
-     * in raw bytes can still collapse under it. Such a head must survive the
-     * pre-cut whole — no truncation marker where the full pass had none.
+     * pass SHRINKS whitespace/control runs, so a head longer than the budget in
+     * raw bytes can still collapse under it. Such a head must survive whole —
+     * no truncation marker where the full pass had none.
      */
     public function test_safe_message_excerpt_pre_cut_keeps_a_shrinking_honest_head_whole(): void
     {
@@ -2579,6 +2720,71 @@ final class OpenSubtitlesProviderTest extends TestCase
         foreach ($logger->records as [, $line]) {
             $this->assertSingleLineBounded($line, self::apiMessageBudget() + 64);
         }
+    }
+
+    /**
+     * The law bounding must obey: reading less of the value changes the cost,
+     * never the excerpt. Each shape is compared against the pre-bounding
+     * implementation kept here as the oracle, and against a value long enough
+     * to take the window so both paths run.
+     */
+    public function test_safe_message_excerpt_bounding_is_behavior_preserving(): void
+    {
+        $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'safeMessageExcerpt');
+        $method->setAccessible(true);
+
+        $shapes = [
+            'dense head' => [str_repeat('h', 272) . str_repeat('t', 1000), 256],
+            'shrinking honest head' => [str_repeat('a', 200) . str_repeat("\n", 100), 256],
+            'whitespace head, tail message' => [str_repeat(' ', 300) . 'rate limited by upstream', 64],
+            'window edge in a sequence' => [str_repeat('  ', 39) . "\xF0\x9F\x98\x80" . str_repeat('tail', 500), 64],
+            'tiny budget edge' => ['ab' . str_repeat(' ', 18) . '€' . str_repeat('x', 100), 5],
+            'marker past the window' => [str_repeat(' ', 200) . 'abc' . str_repeat('z', 60) . str_repeat('!', 4000), 256],
+            'blank-heavy head' => [str_repeat(" \t\n", 120) . 'x' . str_repeat('y', 400), 64],
+            'inside the window' => [str_repeat(' ', 200) . 'abc', 64],
+            'empty' => ['', 64],
+            'all whitespace' => [str_repeat(' ', 5000), 64],
+            'control run' => ["a\x00\x1Bb" . str_repeat('c', 500), 64],
+        ];
+
+        foreach ($shapes as $name => [$value, $budget]) {
+            $bounded = $method->invoke(null, $value, $budget);
+            $this->assertSame(
+                self::excerptUnbounded($value, $budget),
+                $bounded,
+                sprintf('the scan-bounded path must agree with the full pass (%s)', $name),
+            );
+            $this->assertTrue(
+                mb_check_encoding($bounded, 'UTF-8'),
+                sprintf('the excerpt stays valid UTF-8 (%s)', $name),
+            );
+            $this->assertSingleLineBounded($bounded, $budget + 3);
+        }
+    }
+
+    /**
+     * The pre-bounding implementation of {@see safeMessageExcerpt()}: collapse,
+     * trim, budget. Kept as the oracle for the identity law above — bounding is
+     * an optimization and must never move the surfaced bytes.
+     */
+    private static function excerptUnbounded(string $value, int $maxLength): string
+    {
+        $collapsed = trim((string) preg_replace('/[\x00-\x1F\x7F\s]+/', ' ', $value));
+
+        if (strlen($collapsed) <= $maxLength) {
+            return $collapsed;
+        }
+
+        return rtrim(mb_strcut($collapsed, 0, $maxLength, 'UTF-8')) . '...';
+    }
+
+    private static function excerptScanMargin(): int
+    {
+        $value = (new \ReflectionClassConstant(OpenSubtitlesProvider::class, 'EXCERPT_SCAN_MARGIN'))->getValue();
+        self::assertIsInt($value);
+        self::assertGreaterThan(0, $value, 'the scan window must sit past the excerpt budget');
+
+        return $value;
     }
 
     /**

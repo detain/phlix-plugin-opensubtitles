@@ -432,8 +432,10 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * Byte slack added to an excerpt budget when a raw value is pre-cut
      * before it is scanned ({@see safeMessageExcerpt()}, finding 039). The
      * collapse pass shrinks whitespace/control runs to a single space, so a
-     * window of exactly the budget can collapse below it while an honest
-     * head would not; this slack keeps honest heads filling their budget.
+     * window of exactly the budget can collapse below it while an honest head
+     * would not; this slack lets a mildly shrinking dense head be answered by
+     * the bounded pass alone. A head that shrinks below the budget cannot be
+     * judged from its window at all and falls back to the full scan.
      */
     private const EXCERPT_SCAN_MARGIN = 16;
 
@@ -4201,27 +4203,48 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *
      * @return string Single-line bounded excerpt (`'...'`-marked when
      *         truncated; an all-whitespace input legitimately yields '').
+     *         The scan-bounded path is byte-identical to the unbounded one
+     *         for every input: bounding changes how much of the value is
+     *         read, never what is surfaced.
      *
      * @since 0.6.0
      */
     private static function safeMessageExcerpt(string $value, int $maxLength = 64): string
     {
-        // Finding 039: scan bounding. The collapse regex below is a pass over
-        // the WHOLE value, but the excerpt keeps only the head — a MiB-scale
-        // `message` (capped only by MAX_RESPONSE_BYTES) must not pay a full
-        // UTF-8 regex pass to have all but its first $maxLength bytes thrown
-        // away. When the raw value already exceeds the budget, pre-cut to
-        // $maxLength + margin and let only that bounded head ride downstream.
-        // A cut of the prefix is the cut of the whole whenever the window
-        // itself collapses past the budget (collapse only shrinks, and
-        // mb_strcut reads no byte past $maxLength), so an honest head yields
-        // the identical excerpt in one bounded pass; a head stuffed past the
-        // window with whitespace/control runs reads as that bounded head.
-        if (strlen($value) > $maxLength + self::EXCERPT_SCAN_MARGIN) {
-            $value = substr($value, 0, $maxLength + self::EXCERPT_SCAN_MARGIN);
-        }
+        // Finding 039: scan bounding. The collapse pass below is a pass over
+        // the value it is handed, but the excerpt keeps only the head — a
+        // MiB-scale `message` (capped only by MAX_RESPONSE_BYTES) must not pay
+        // a full UTF-8 regex pass to have all but its first $maxLength bytes
+        // thrown away. The window is therefore taken with mb_strcut, NOT with
+        // substr: a cut on a raw byte offset splits the multi-byte sequence it
+        // lands inside, and the dangling continuation bytes survive
+        // collapse+trim to be returned whole by the short arm below — an
+        // invalid-UTF-8 excerpt crossing the log/throw boundary, where a host
+        // that JSON-encodes the record gets `false` (the estate UTF-8 law of
+        // S-oss-010, and the promise the cut at the end of this method makes).
+        // mb_strcut reads no byte past the window and never splits a sequence,
+        // so the window is a character-aligned prefix of the value.
+        $windowBytes = $maxLength + self::EXCERPT_SCAN_MARGIN;
+        $scan = strlen($value) > $windowBytes
+            ? (string) mb_strcut($value, 0, $windowBytes, 'UTF-8')
+            : $value;
 
-        $collapsed = trim((string) preg_replace('/[\x00-\x1F\x7F\s]+/', ' ', $value));
+        $collapsed = self::collapseToSingleLine($scan);
+
+        // The collapsed window is a prefix of the collapsed whole, so once the
+        // window passes the budget nothing past it can change the first
+        // $maxLength bytes: one bounded pass, and the arm below marks the
+        // excerpt as truncated because the value really was cut. Below the
+        // budget the prefix property decides nothing — a whitespace-stuffed
+        // head collapses under the window and says nothing about whether the
+        // message lives past it, and taking that window as the whole value
+        // loses the truncation marker and can report a message that exists as
+        // absent. The bounded answer is therefore dropped and the value is
+        // scanned as before bounding: the unbounded pass is paid for only by
+        // the values that need their tail.
+        if ($scan !== $value && strlen($collapsed) <= $maxLength) {
+            $collapsed = self::collapseToSingleLine($value);
+        }
 
         if (strlen($collapsed) <= $maxLength) {
             return $collapsed;
@@ -4230,6 +4253,20 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         // mb_strcut keeps the byte budget but never splits a UTF-8 sequence,
         // so a cut through provider-supplied multibyte text stays valid.
         return rtrim(mb_strcut($collapsed, 0, $maxLength, 'UTF-8')) . '...';
+    }
+
+    /**
+     * Flatten every whitespace and control run of a raw value to a single
+     * space and trim the ends — the shape {@see safeMessageExcerpt()} budgets
+     * and the shape every log line on this path must take.
+     *
+     * The class is byte-oriented (no `/u` modifier) and matches only
+     * \x00-\x1F, space and \x7F, all below the UTF-8 lead and continuation
+     * range, so collapsing can never split or rewrite a multi-byte sequence.
+     */
+    private static function collapseToSingleLine(string $value): string
+    {
+        return trim((string) preg_replace('/[\x00-\x1F\x7F\s]+/', ' ', $value));
     }
 
     /**
