@@ -587,7 +587,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     /**
      * Per-path memo of computed moviehashes, validated against the fstat
      * stamp of the open handle on every call (see
-     * {@see self::computeMovieHash()}). Bounded by
+     * {@see self::computeMovieHashAndSize()}). Bounded by
      * {@see self::MOVIE_HASH_MEMO_MAX}; only non-empty hashes are stored.
      *
      * @var array<string, array{size: int, mtime: int, change_time: int, hash: string}>
@@ -1287,12 +1287,13 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     /**
      * The shared hash→filename fallback sequence behind both path-search
      * entries ({@see searchByPath()} and {@see searchByPathRaw()}): compute
-     * the OSDb moviehash once, query by hash+size when the file is hashable,
-     * and fall back to the filename heuristic when the hash is unusable or
-     * matched nothing. The two entries differ only in language handling
-     * (mapped CSV vs. documented verbatim pass-through) and return shape —
-     * that difference lives in the injected callables; the sequence itself
-     * is expressed exactly once here.
+     * the OSDb moviehash once — with the byte size from that SAME fstat, per
+     * {@see self::computeMovieHashAndSize()} — query by hash+size when the
+     * file is hashable, and fall back to the filename heuristic when the hash
+     * is unusable or matched nothing. The two entries differ only in language
+     * handling (mapped CSV vs. documented verbatim pass-through) and return
+     * shape — that difference lives in the injected callables; the sequence
+     * itself is expressed exactly once here.
      *
      * @param callable(string, int): list<array{
      *     id: string, language: non-empty-string, format: non-empty-string, downloads: int,
@@ -1318,8 +1319,14 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      */
     private static function hashThenFilenameSearch(string $path, callable $byHash, callable $byFilename): array
     {
-        $hash = self::computeMovieHash($path);
-        $size = is_file($path) ? filesize($path) : false;
+        // One fstat view: the size below is the byte count the hash was
+        // computed from. A second stat view of the path would be a separate
+        // syscall pair that an append can slip between, minting a
+        // (hash-of-N1, size-of-N2) combination that can never match upstream
+        // (finding phlix-opensubtitles-016).
+        $pair = self::computeMovieHashAndSize($path);
+        $hash = $pair['hash'];
+        $size = $pair['size'];
 
         if ($hash !== '' && $size !== false && $size > 0) {
             $results = $byHash($hash, $size);
@@ -3793,15 +3800,42 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * 64-bit unsigned arithmetic is done with split 32-bit halves so it is exact
      * on any platform and never promotes to float on overflow.
      *
-     * The file's size and timestamps come from `fstat()` on the same handle
-     * that is read, so the validation stamp, the size seed and the seek offset
-     * cannot disagree through a check-then-read race, and `fopen()` failing
-     * (missing, unreadable, permission revoked since a previous call) is the
-     * readability law — no separate `is_file()`/`is_readable()`/`filesize()`
-     * stat trio to collapse. Successful results are memoized per path, keyed
-     * against that fstat stamp: a repeat call for an unchanged file costs an
-     * open/stat/close with no data read. Replacements and appends change at
-     * least one stamp element and recompute; the accepted residual is an
+     * A caller that also needs the byte size MUST take the pair from
+     * {@see self::computeMovieHashAndSize()} instead of stat-ing the path a
+     * second time: two stat views of one path disagree the moment anything
+     * appends, and a (hash-of-N1, size-of-N2) pair can never match upstream
+     * (finding phlix-opensubtitles-016).
+     *
+     * @param string $filePath Absolute path to the media file.
+     *
+     * @return string 16-char lowercase hex `moviehash`, or '' when the file is
+     *         missing, unreadable, or smaller than one 64 KiB chunk.
+     *
+     * @since 0.4.0
+     */
+    public static function computeMovieHash(string $filePath): string
+    {
+        return self::computeMovieHashAndSize($filePath)['hash'];
+    }
+
+    /**
+     * Compute the OpenSubtitles `moviehash` for a media file together with the
+     * byte size that hash was computed from — the one-`fstat()` view the hash
+     * search consumes (finding phlix-opensubtitles-016).
+     *
+     * The algorithm itself is documented at {@see self::computeMovieHash()}.
+     *
+     * Single-stat law: the file's size and timestamps come from `fstat()` on
+     * the same handle that is read, so the validation stamp, the size seed, the
+     * seek offset and the size handed back to the caller cannot disagree
+     * through a check-then-read race, and `fopen()` failing (missing,
+     * unreadable, permission revoked since a previous call) is the readability
+     * law — no separate `is_file()`/`is_readable()`/`filesize()` stat trio to
+     * collapse. Successful results are memoized per path, keyed against that
+     * fstat stamp: a repeat call for an unchanged file costs an open/stat/close
+     * with no data read, and the memoized hash travels back with the very size
+     * it was validated against. Replacements and appends change at least one
+     * stamp element and recompute both halves; the accepted residual is an
      * in-place content rewrite that lands in the same clock second on the
      * same size and preserves timestamps (second-granularity stat), which the
      * memo cannot see — the same window every stat-keyed file cache has.
@@ -3813,18 +3847,20 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *
      * @param string $filePath Absolute path to the media file.
      *
-     * @return string 16-char lowercase hex `moviehash`, or '' when the file is
-     *         missing, unreadable, or smaller than one 64 KiB chunk.
+     * @return array{hash: string, size: int|false} the `moviehash` ('' when the
+     *         file is missing, unreadable, or smaller than one 64 KiB chunk)
+     *         paired with the byte size that SAME `fstat()` reported — false
+     *         only when there was no regular file to stat at all.
      *
-     * @since 0.4.0
+     * @since 0.6.0
      */
-    public static function computeMovieHash(string $filePath): string
+    private static function computeMovieHashAndSize(string $filePath): array
     {
         // Suppress fopen's warning: a missing or unreadable path is a normal
         // '' outcome here, and the readability check lives in this call.
         $handle = @fopen($filePath, 'rb');
         if ($handle === false) {
-            return '';
+            return ['hash' => '', 'size' => false];
         }
 
         $stat = fstat($handle);
@@ -3833,7 +3869,8 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         // reject (directories, fifos, devices, or a failed stat).
         if ($stat === false || (($stat['mode'] & 0170000) !== 0100000)) {
             fclose($handle);
-            return '';
+
+            return ['hash' => '', 'size' => false];
         }
 
         $size = $stat['size'];
@@ -3852,12 +3889,15 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         ) {
             fclose($handle);
 
-            return $memoHit['hash'];
+            // The stamp matched, so the memoized hash was computed from this
+            // exact size: both halves of the pair are one file's two views.
+            return ['hash' => $memoHit['hash'], 'size' => $size];
         }
 
         if ($size < self::HASH_CHUNK_SIZE) {
             fclose($handle);
-            return '';
+
+            return ['hash' => '', 'size' => $size];
         }
 
         // Seed the accumulator with the file size, split into 32-bit halves.
@@ -3874,7 +3914,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             || strlen($firstChunk) < self::HASH_CHUNK_SIZE
             || strlen($lastChunk) < self::HASH_CHUNK_SIZE
         ) {
-            return '';
+            return ['hash' => '', 'size' => $size];
         }
 
         foreach ([$firstChunk, $lastChunk] as $chunk) {
@@ -3903,7 +3943,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             'hash' => $hash,
         ];
 
-        return $hash;
+        return ['hash' => $hash, 'size' => $size];
     }
 
     /**

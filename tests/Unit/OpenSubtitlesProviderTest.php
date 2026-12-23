@@ -2564,6 +2564,125 @@ final class OpenSubtitlesProviderTest extends TestCase
         }
     }
 
+    /**
+     * Single-fstat pairing law (finding phlix-opensubtitles-016): the private
+     * pair view hands back the hash together with the byte size that SAME
+     * fstat reported. All-zero fixtures make the pair's self-consistency
+     * directly checkable — the hash reduces to the file size — so a stale
+     * half (the (hash-of-N1, size-of-N2) shape a re-stat could mint across
+     * an append) fails the hexdec(hash) === size pin instead of silently
+     * degrading the metered hash leg. The memo is process-global, so the test
+     * resets it on entry and exit to keep test order from leaking.
+     */
+    public function test_compute_hash_and_size_pair_stays_consistent_across_an_append(): void
+    {
+        $file = $this->makeFixture(str_repeat("\0", 131072));
+        $pair = new \ReflectionMethod(OpenSubtitlesProvider::class, 'computeMovieHashAndSize');
+        $memo = new \ReflectionProperty(OpenSubtitlesProvider::class, 'movieHashMemo');
+        $memo->setAccessible(true);
+
+        try {
+            $memo->setValue(null, []);
+
+            $first = self::hashOf($pair->invoke(null, $file), 'computeMovieHashAndSize');
+            $this->assertSame('0000000000020000', self::stringOf($first['hash'], 'first pair hash'));
+            $this->assertSame(131072, $first['size']);
+            $this->assertSame(
+                131072,
+                hexdec(self::stringOf($first['hash'], 'first pair hash')),
+                'both halves of the pair must describe one file view',
+            );
+
+            // Grow the file: the recomputed pair moves BOTH halves to the new
+            // size together — never a stale hash riding a fresh size.
+            $this->assertSame(1, file_put_contents($file, "\0", FILE_APPEND));
+
+            $second = self::hashOf($pair->invoke(null, $file), 'computeMovieHashAndSize');
+            $this->assertSame('0000000000020001', self::stringOf($second['hash'], 'appended pair hash'));
+            $this->assertSame(131073, $second['size']);
+            $this->assertSame(
+                131073,
+                hexdec(self::stringOf($second['hash'], 'appended pair hash')),
+                'an append must recompute the pair as one view',
+            );
+
+            // Memo hit: the stored hash travels back with the very size it was
+            // validated against — the identical pair, not a re-stat of it.
+            $third = self::hashOf($pair->invoke(null, $file), 'computeMovieHashAndSize');
+            $this->assertSame($second, $third, 'a memo hit must return the identical pair');
+        } finally {
+            $memo->setValue(null, []);
+            unlink($file);
+        }
+    }
+
+    /**
+     * The public hash view is a pure projection of the pair: same algorithm,
+     * same memo, same value. The size half keeps the two '' meanings apart —
+     * a too-small file is stat-able and reports its true size, while a
+     * missing/unreadable path reports false — which is what lets the search
+     * leg guard stay honest without a second stat view of the path.
+     */
+    public function test_compute_hash_pair_projects_to_the_public_view(): void
+    {
+        $file = $this->makeFixture(str_repeat("\0", 131072));
+        $tiny = $this->makeFixture(str_repeat("\0", 1024));
+        $pair = new \ReflectionMethod(OpenSubtitlesProvider::class, 'computeMovieHashAndSize');
+
+        try {
+            $result = self::hashOf($pair->invoke(null, $file), 'computeMovieHashAndSize');
+            $this->assertSame(
+                OpenSubtitlesProvider::computeMovieHash($file),
+                self::stringOf($result['hash'], 'pair hash'),
+            );
+            $this->assertSame(131072, $result['size']);
+
+            $small = self::hashOf($pair->invoke(null, $tiny), 'computeMovieHashAndSize');
+            $this->assertSame('', $small['hash']);
+            $this->assertSame(1024, $small['size'], 'a too-small file still reports its true size');
+
+            $missing = self::hashOf(
+                $pair->invoke(null, '/nonexistent/path/file.mkv'),
+                'computeMovieHashAndSize',
+            );
+            $this->assertSame('', $missing['hash']);
+            $this->assertFalse($missing['size'], 'no regular file to stat pairs the hash with false');
+        } finally {
+            unlink($file);
+            unlink($tiny);
+        }
+    }
+
+    /**
+     * Grep pin for the consumer law (finding phlix-opensubtitles-016): the
+     * shared hash→filename sequence must take its (hash, size) pair from the
+     * single-fstat view — no second stat of the path may reappear inside the
+     * method. The slice is exactly the method's own reflection line range, so
+     * the pin cannot be emptied by a rename elsewhere in the file, and it
+     * counts the syscalls the old re-stat cost: two per search, gone.
+     */
+    public function test_hash_then_filename_search_never_restats_the_path(): void
+    {
+        $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'hashThenFilenameSearch');
+        $sourceFile = $method->getFileName();
+        $start = $method->getStartLine();
+        $end = $method->getEndLine();
+
+        $lines = is_string($sourceFile) ? file($sourceFile) : false;
+        $body = (is_array($lines) && is_int($start) && is_int($end))
+            ? implode('', array_slice($lines, $start - 1, $end - $start + 1))
+            : '';
+        $this->assertNotSame('', $body, 'the pin must actually see the method body');
+
+        $this->assertStringContainsString(
+            'computeMovieHashAndSize(',
+            $body,
+            'the search must take the pair from the single-fstat view',
+        );
+        $this->assertStringNotContainsString('is_file(', $body, 'no second stat view may reappear in the sequence');
+        $this->assertStringNotContainsString('filesize(', $body, 'no second stat view may reappear in the sequence');
+    }
+
     // ---------------------------------------------------------------------
     // SubtitleDownload DTO / exception
     // ---------------------------------------------------------------------
