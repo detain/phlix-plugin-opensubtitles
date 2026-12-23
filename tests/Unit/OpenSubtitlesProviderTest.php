@@ -7228,6 +7228,150 @@ final class OpenSubtitlesProviderTest extends TestCase
     }
 
     /**
+     * S-oss-017 (finding 017, PERF half): a response that lands AFTER the
+     * cooperative wait abandoned the request must not have its body
+     * materialized. The progress guard's running total ($receivedBytes,
+     * captured by reference into the success callback) is the size signal:
+     * a body that streamed past the late-feed JSON budget is a payload,
+     * not a declaration, so its stream is never read — no copy, no decode,
+     * no latch. Red-first against the old unconditional
+     * getContents()+json_decode: the counting stream convicts the copy,
+     * the quota latch convicts the decode.
+     */
+    public function test_late_oversized_body_after_abandonment_is_never_read_or_decoded(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $provider->onEnable($this->stubContainer());
+        $recorder = $this->installRecordingHttpClient($provider);
+
+        $budget = (new \ReflectionClassConstant(OpenSubtitlesProvider::class, 'LATE_FEED_JSON_BUDGET_BYTES'))->getValue();
+        self::assertIsInt($budget);
+        self::assertGreaterThanOrEqual(4096, $budget, 'the budget must stay above any honest API declaration');
+        self::assertLessThan($this->responseCap(), $budget, 'the budget is a JSON budget, not a payload budget');
+
+        $seam = new \ReflectionProperty(OpenSubtitlesProvider::class, 'requestWaitBoundOverride');
+        $seam->setAccessible(true);
+        $seam->setValue(null, static fn (): int => 0);
+
+        try {
+            try {
+                $provider->searchByImdbIdRaw('tt1234567');
+                $this->fail('an unanswered wait must time out');
+            } catch (OpenSubtitlesException $thrown) {
+                $this->assertStringContainsString('timed out', $thrown->getMessage());
+            }
+
+            // The wire streamed a full 10 MiB subtitle body before the late
+            // success lands — exactly at the response cap, so the progress
+            // guard itself stays silent and only the feed budget bites.
+            $onProgress = $recorder->dials[0]['options']['progress'] ?? null;
+            if (!is_callable($onProgress)) {
+                $this->fail('the progress guard must be handed to the client');
+            }
+            $onProgress(str_repeat('x', $this->responseCap()));
+
+            $onSuccess = $recorder->dials[0]['options']['success'] ?? null;
+            if (!is_callable($onSuccess)) {
+                $this->fail('the success callback must be handed to the client');
+            }
+
+            // The stream carries a latch-shaped declaration: were the
+            // callback to read it (the old behavior), the quota latch would
+            // arm and the read counter would convict the copy.
+            $body = new CountingBodyStream((string) json_encode([
+                'remaining' => 0,
+                'reset_time_utc' => gmdate('Y-m-d\TH:i:s\Z', time() + 3600),
+            ]));
+            $onSuccess(new \Workerman\Http\Response(200, [], $body));
+
+            $this->assertSame(0, $body->readCount, 'an abandoned oversized landing must not copy the body');
+            $this->assertNull(
+                $this->privateProperty($provider, 'quotaBlockedUntil'),
+                'an abandoned oversized landing must not decode a quota declaration',
+            );
+            $this->assertNull(
+                $this->privateProperty($provider, 'rateLimitedUntil'),
+                'a 200 landing arms no rate window',
+            );
+        } finally {
+            $seam->setValue(null, null);
+        }
+    }
+
+    /**
+     * S-oss-017 (finding 017, DATA half): the abandonment feed is
+     * origin-gated like the live path it must never out-widen — a late
+     * landing from a TRUSTED CDN link host carries no account declaration.
+     * Red-first against the old origin-agnostic feed: the link host's
+     * `{"remaining":0}` parked the quota latch ≤24 h and its 429 parked
+     * the rate latch, from a response no caller ever admitted through a
+     * status band. The API-origin twins stay pinned by the finding-026
+     * tests above.
+     */
+    public function test_late_link_host_answer_after_abandonment_parks_no_latch(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $provider->onEnable($this->stubContainer());
+
+        $recorder = new RecordingHttpClient();
+        $prop = new \ReflectionProperty(OpenSubtitlesProvider::class, 'httpClients');
+        $prop->setAccessible(true);
+        $prop->setValue($provider, [
+            'api.opensubtitles.com' => $recorder,
+            'dl.opensubtitles.com' => $recorder,
+        ]);
+
+        $seam = new \ReflectionProperty(OpenSubtitlesProvider::class, 'requestWaitBoundOverride');
+        $seam->setAccessible(true);
+        $seam->setValue(null, static fn (): int => 0);
+
+        try {
+            // Step 1 answers with a trusted link; the step-2 GET to the
+            // link host is the request the wait abandons.
+            $recorder->pending = [new \Workerman\Http\Response(
+                200,
+                [],
+                (string) json_encode([
+                    'link' => 'https://dl.opensubtitles.com/dl/abc123',
+                    'remaining' => 5,
+                ]),
+            )];
+
+            try {
+                $provider->downloadRaw(123);
+                $this->fail('the unanswered step-2 wait must time out');
+            } catch (OpenSubtitlesException $thrown) {
+                $this->assertStringContainsString('timed out', $thrown->getMessage());
+            }
+
+            $this->assertCount(2, $recorder->dials, 'step 1 and the abandoned step-2 leg dial exactly once each');
+            $onSuccess = $recorder->dials[1]['options']['success'] ?? null;
+            if (!is_callable($onSuccess)) {
+                $this->fail('the step-2 success callback must be handed to the client');
+            }
+
+            // The CDN echoes an exhausted quota...
+            $onSuccess(new \Workerman\Http\Response(200, [], (string) json_encode([
+                'remaining' => 0,
+                'reset_time_utc' => gmdate('Y-m-d\TH:i:s\Z', time() + 3600),
+            ])));
+            $this->assertNull(
+                $this->privateProperty($provider, 'quotaBlockedUntil'),
+                "a trusted CDN's remaining=0 must not park the account quota latch",
+            );
+
+            // ...and the same leg's late 429 must not park the rate latch.
+            $onSuccess(new \Workerman\Http\Response(429, ['Retry-After' => '600'], ''));
+            $this->assertNull(
+                $this->privateProperty($provider, 'rateLimitedUntil'),
+                'a trusted CDN 429 landing after abandonment must not park the account rate latch',
+            );
+        } finally {
+            $seam->setValue(null, null);
+        }
+    }
+
+    /**
      * A throw escaping the dial synchronously — the psr7 Uri parser
      * rejecting a malformed response-supplied URL is the indicted shape —
      * must be converted into the single declared class (finding 037): the
@@ -9601,6 +9745,106 @@ final class RecordingHttpClient extends \Workerman\Http\Client
         }
 
         return null;
+    }
+}
+
+/**
+ * PSR-7 body double that counts reads (S-oss-017, finding 017): the
+ * late-landing pin convicts any attempt to materialize an abandoned
+ * oversized body — the old success callback called getContents()
+ * unconditionally, so a late 10 MiB subtitle cost a full copy plus a
+ * multi-MB decode nobody read.
+ */
+final class CountingBodyStream implements \Psr\Http\Message\StreamInterface
+{
+    public int $readCount = 0;
+
+    public function __construct(private string $contents)
+    {
+    }
+
+    public function __toString(): string
+    {
+        return $this->contents;
+    }
+
+    public function close(): void
+    {
+        // Closing is not reading: the abandonment path may close the stream
+        // unread, which must stay the green outcome.
+    }
+
+    /**
+     * @return null
+     */
+    public function detach()
+    {
+        return null;
+    }
+
+    public function getSize(): int
+    {
+        return strlen($this->contents);
+    }
+
+    public function tell(): int
+    {
+        return 0;
+    }
+
+    public function eof(): bool
+    {
+        return true;
+    }
+
+    public function isSeekable(): bool
+    {
+        return false;
+    }
+
+    public function seek(int $offset, int $whence = SEEK_SET): void
+    {
+    }
+
+    public function rewind(): void
+    {
+    }
+
+    public function isWritable(): bool
+    {
+        return false;
+    }
+
+    public function write(string $string): int
+    {
+        throw new \RuntimeException('CountingBodyStream is not writable');
+    }
+
+    public function isReadable(): bool
+    {
+        return true;
+    }
+
+    public function read(int $length): string
+    {
+        $this->readCount++;
+
+        return $this->contents;
+    }
+
+    public function getContents(): string
+    {
+        $this->readCount++;
+
+        return $this->contents;
+    }
+
+    /**
+     * @return mixed
+     */
+    public function getMetadata(?string $key = null)
+    {
+        return $key === null ? [] : null;
     }
 }
 

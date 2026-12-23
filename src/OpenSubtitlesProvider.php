@@ -263,6 +263,24 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     private const MAX_RESPONSE_BYTES = 10_485_760;
 
     /**
+     * Byte budget under which the body of a LATE-LANDING response (one that
+     * arrives after the cooperative wait abandoned it, {@see
+     * feedLatchesAfterAbandonment()}) is materialized and decoded to look for
+     * rate/quota declarations (finding 017).
+     *
+     * An honest API declaration — a 429 with `Retry-After`, or a step-1
+     * envelope carrying `remaining`/`reset_time_utc` — is a few KiB at most;
+     * 64 KiB sits an order of magnitude above that while staying two orders
+     * below {@see MAX_RESPONSE_BYTES}. Past the budget the landing is a
+     * payload, not a declaration: its stream is closed unread, so a late
+     * 10 MiB subtitle body costs no copy and no decode for a caller who
+     * already gave up. The `progress` guard's running byte total is the
+     * size signal — the body never has to be read to know it is too big
+     * to be a declaration.
+     */
+    private const LATE_FEED_JSON_BUDGET_BYTES = 65_536;
+
+    /**
      * Chunk size (bytes) read from the head and tail of a media file for the
      * OpenSubtitles `moviehash` — 64 KiB, per the algorithm specification.
      */
@@ -2791,6 +2809,13 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             return self::assertWithinResponseCap(($this->transport)($method, $url, $headers, $body));
         }
 
+        // The request's origin, decided once here from the final URL: the
+        // abandonment feed in the success callback below is origin-gated
+        // exactly like the live feed sites it stands behind (finding 017),
+        // and a late callback must never re-derive what the dial already
+        // knew. The seam path above never reaches a late landing.
+        $isApiOriginRequest = self::isApiOrigin($url);
+
         $state = ['status' => 0, 'body' => '', 'headers' => [], 'error' => null, 'done' => false];
 
         // Set the moment the cooperative wait gives up below; captured by
@@ -2824,27 +2849,56 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
                     throw new OpenSubtitlesException(self::responseCapExceededMessage());
                 }
             },
-            'success' => function (Response $response) use (&$state, &$waiterAbandoned): void {
+            'success' => function (Response $response) use (
+                &$state,
+                &$waiterAbandoned,
+                &$receivedBytes,
+                $isApiOriginRequest,
+            ): void {
                 $state['status'] = $response->getStatusCode();
-                $state['body'] = $response->getBody()->getContents();
                 // PSR-7 shape: array<string, list<string>>. The 429 Retry-After
                 // and future header consumers read it through headerValue().
                 $state['headers'] = $response->getHeaders();
-                $state['done'] = true;
 
                 if ($waiterAbandoned) {
-                    // The caller already saw the local timeout; this late
-                    // landing's 429 Retry-After / quota declarations are
-                    // still real upstream information and must not be
-                    // silently dropped (finding 026).
+                    // The caller already saw the local timeout and nobody
+                    // reads this $state any more, so materializing the body
+                    // would cost a copy — and the feed below a decode — that
+                    // no business logic can ever observe (finding 017). The
+                    // declarations worth salvaging ride the status line and
+                    // the headers; a body adds only the API's JSON quota
+                    // envelope, and only when it is small enough to BE one:
+                    // past LATE_FEED_JSON_BUDGET_BYTES (measured on the
+                    // progress guard's running total, captured by reference)
+                    // the landing is a payload, not a declaration, and its
+                    // stream is closed unread. The origin gate mirrors the
+                    // live feeders — a foreign link host's answer never
+                    // arms the account latches from this path.
+                    $lateBody = '';
+                    if ($isApiOriginRequest && $receivedBytes <= self::LATE_FEED_JSON_BUDGET_BYTES) {
+                        $lateBody = (string) $response->getBody()->getContents();
+                        if (!str_starts_with($lateBody, '{')) {
+                            // Not a JSON object: nothing in it can declare a
+                            // window, and the feed never decodes it.
+                            $lateBody = '';
+                        }
+                    } else {
+                        $response->getBody()->close();
+                    }
+
                     /** @var array<string, list<string>> $lateHeaders */
                     $lateHeaders = $state['headers'];
                     $this->feedLatchesAfterAbandonment([
                         'status' => $state['status'],
-                        'body' => $state['body'],
+                        'body' => $lateBody,
                         'headers' => $lateHeaders,
-                    ]);
+                    ], $isApiOriginRequest);
+
+                    return;
                 }
+
+                $state['body'] = $response->getBody()->getContents();
+                $state['done'] = true;
             },
             'error' => function (Throwable $error) use (&$state): void {
                 $state['error'] = $error;
@@ -2988,20 +3042,47 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * arriving here is real upstream information, and dropping it silently
      * invites the next call to re-dial straight into the declared window.
      *
-     * Both recorders self-gate (only a 429 with a parseable Retry-After, or
-     * a remaining=0 body with a future reset_time_utc, arms anything) and
-     * are idempotent, so re-feeding is harmless. The order mirrors the live
-     * feeders: quota first, then the rate window.
+     * Origin-gated (finding 017): only a landing from the API origin may
+     * arm the account latches. The abandonment path admits a response
+     * through no status band and no caller, so a foreign (download-link)
+     * host's body is never a source of account declarations here — one
+     * hostile or misconfigured CDN edge could otherwise park both latches
+     * for their full clamp horizon. The LIVE step-2 leg stays as S-oss-024
+     * landed it (its 429 feeds the rate latch deliberately, documented at
+     * {@see rememberRateWindow()}); this gate narrows only the late feed,
+     * which must never out-widen the live path it stands behind.
+     *
+     * The body arrives pre-screened by the success callback — empty unless
+     * the landing was an API-origin dial whose streamed size fit
+     * {@see LATE_FEED_JSON_BUDGET_BYTES} and began with `{` — so the decode
+     * here runs over declaration-sized JSON only. Both recorders self-gate
+     * (only a 429 with a parseable Retry-After, or a remaining=0 body with
+     * a future reset_time_utc, arms anything) and are idempotent, so
+     * re-feeding is harmless. The order mirrors the live feeders: quota
+     * first, then the rate window.
      *
      * @param array{status:int, body:string, headers:array<string, list<string>>} $response
      *
      * @return void
      */
-    private function feedLatchesAfterAbandonment(array $response): void
+    private function feedLatchesAfterAbandonment(array $response, bool $isApiOrigin): void
     {
-        $decoded = json_decode($response['body'], true);
-        /** @var array<string, mixed> $data */
-        $data = is_array($decoded) ? $decoded : [];
+        if (!$isApiOrigin) {
+            $this->logger->debug(
+                'OpenSubtitles response landed after the local wait abandoned a foreign-origin'
+                    . ' request; its declarations are not fed to the account latches',
+                ['status' => $response['status']],
+            );
+
+            return;
+        }
+
+        $data = [];
+        if ($response['body'] !== '') {
+            $decoded = json_decode($response['body'], true);
+            /** @var array<string, mixed> $data */
+            $data = is_array($decoded) ? $decoded : [];
+        }
 
         $this->rememberQuotaWindow($data);
         $this->rememberRateWindow($response);
@@ -3205,14 +3286,15 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * Origin-scoping (S-oss-024): the direct feed sites are API-origin dials
      * (`login`, search, step-1 `download`) except the step-2 content leg,
      * which dials the response-supplied link host; the sixth feeder,
-     * {@see feedLatchesAfterAbandonment()}, is origin-agnostic — it re-feeds
-     * whatever late-landing response it holds, so it can carry a link-host 429
-     * from that step-2 leg just as it can an API-origin one. A link-host 429
-     * feeds the same latch deliberately — the rate gateway fronts both hosts
-     * and the window it declares is account-wide — and the latch itself
-     * carries no origin: it only holds back future dials, so remembering a
-     * foreign-host window can never leak a credential to the host that
-     * declared it.
+     * {@see feedLatchesAfterAbandonment()}, is API-origin-gated (finding
+     * 017): a late landing from the link host arms nothing, because the
+     * abandonment path admits a response through no status band and a
+     * foreign edge's body is never the API's account declaration. A
+     * link-host 429 on the LIVE step-2 leg feeds the same latch
+     * deliberately — the rate gateway fronts both hosts and the window it
+     * declares is account-wide — and the latch itself carries no origin: it
+     * only holds back future dials, so remembering a foreign-host window
+     * can never leak a credential to the host that declared it.
      *
      * @param array{status:int, body:string, headers?:array<string,string|list<string>>} $response
      *
