@@ -1197,6 +1197,39 @@ final class OpenSubtitlesProviderTest extends TestCase
         $this->assertCount(2, $history, 'the blocked second download must not dial out');
     }
 
+    /**
+     * Finding 030 (S-oss-023): the guard render must never depend on the
+     * remembered message having been written. The pre-fix order armed the
+     * latch BEFORE assigning the render context, so an armed window with
+     * unset context was one insertion away from observable; the refusal then
+     * cast a null message to the empty string. Arm that exact half-state
+     * directly and demand the full fallback sentence.
+     */
+    public function test_local_quota_refusal_renders_the_fallback_when_no_message_was_remembered(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $history = [];
+        $this->installFakeTransport($provider, [], $history);
+        $provider->onEnable($this->stubContainer());
+
+        // The hazard state: latch armed, render context never assigned.
+        $this->setPrivateProperty($provider, 'quotaBlockedUntil', time() + 3600);
+        $this->setPrivateProperty($provider, 'quotaDeadlineNs', hrtime(true) + 3600_000_000_000);
+
+        try {
+            $provider->downloadRaw(1);
+            $this->fail('Expected the armed quota window to refuse locally.');
+        } catch (OpenSubtitlesQuotaExceededException $e) {
+            $this->assertSame(
+                'OpenSubtitles download quota exhausted; not retried locally until the quota window resets',
+                $e->getMessage(),
+                'the render default must fill a never-assigned message, never a bare suffix',
+            );
+        }
+
+        $this->assertCount(0, $history, 'the local refusal never dials out');
+    }
+
     public function test_local_quota_refusal_keeps_a_truncated_api_message_ellipsis_before_the_join(): void
     {
         $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
@@ -5681,6 +5714,11 @@ final class OpenSubtitlesProviderTest extends TestCase
                     $thrown->getMessage(),
                     'the timeout arm surfaces the production HTTP_TIMEOUT_SEC bound',
                 );
+                $this->assertStringNotContainsString(
+                    'may have been processed upstream',
+                    $thrown->getMessage(),
+                    'an unmetered (search) timeout carries no at-least-once claim (finding 036)',
+                );
             }
 
             $this->assertSame(
@@ -5689,6 +5727,41 @@ final class OpenSubtitlesProviderTest extends TestCase
                 'the timeout releases the in-flight marker (finding 024: the marker bounds the wait, not the wire)',
             );
             $this->assertCount(1, $recorder->dials, 'an abandoned request dials exactly once');
+        } finally {
+            $seam->setValue(null, null);
+        }
+    }
+
+    /**
+     * Finding 036: the quota-consuming step-1 POST is at-least-once — a local
+     * timeout does not mean the vendor never registered the download. The
+     * metered dial's timeout must therefore carry the honesty suffix through
+     * downloadRaw's wrapper, where an orchestrator deciding whether to retry
+     * reads it, while the unmetered search arm above stays without it.
+     */
+    public function test_metered_step1_timeout_discloses_at_least_once_processing(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $provider->onEnable($this->stubContainer());
+        $recorder = $this->installRecordingHttpClient($provider);
+
+        $seam = new \ReflectionProperty(OpenSubtitlesProvider::class, 'requestWaitBoundOverride');
+        $seam->setAccessible(true);
+        $seam->setValue(null, static fn (): int => 0);
+
+        try {
+            try {
+                $provider->downloadRaw(123);
+                $this->fail('an unanswered metered wait must time out');
+            } catch (OpenSubtitlesException $thrown) {
+                $this->assertStringContainsString(
+                    'HTTP request timed out after 30s; the request may have been processed upstream',
+                    $thrown->getMessage(),
+                    'the step-1 timeout surfaces the production bound plus the at-least-once disclosure',
+                );
+            }
+
+            $this->assertCount(1, $recorder->dials, 'an abandoned metered request dials exactly once');
         } finally {
             $seam->setValue(null, null);
         }

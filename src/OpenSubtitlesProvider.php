@@ -369,6 +369,26 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     private const QUOTA_LOCAL_REFUSAL_SUFFIX = '; not retried locally until the quota window resets';
 
     /**
+     * The quota notice a local refusal leads with when the API supplied none.
+     *
+     * It is both the fallback {@see rememberQuotaWindow()} stores and the
+     * default the guard renders with, so a refusal never depends on the
+     * remembered message having been written by the time the block is armed
+     * (finding 030).
+     */
+    private const QUOTA_MESSAGE_FALLBACK = 'OpenSubtitles download quota exhausted';
+
+    /**
+     * Appended to the timeout of a metered dial (finding 036).
+     *
+     * The local wait gave up, not the wire: the POST may still have reached
+     * the vendor and been registered, so a quota-consuming request that
+     * timed out is at-least-once and its caller must know that before it
+     * decides to retry.
+     */
+    private const METERED_TIMEOUT_SUFFIX = '; the request may have been processed upstream';
+
+    /**
      * OpenSubtitles API key (consumer token).
      */
     private string $apiKey;
@@ -2048,6 +2068,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
                 self::API_BASE . 'download',
                 array_merge($contentType, $this->authHeaders()),
                 $payload,
+                metered: true,
             );
 
             // A 401 here means our session token died server-side. The
@@ -2073,6 +2094,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
                     self::API_BASE . 'download',
                     array_merge($contentType, $this->authHeaders()),
                     $payload,
+                    metered: true,
                 );
             }
         } catch (OpenSubtitlesException $e) {
@@ -2342,6 +2364,13 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * @param string                $url     Absolute URL (or a path relative to API_BASE).
      * @param array<string, string> $headers Request headers.
      * @param string|null           $body    Raw request body (JSON), or null.
+     * @param bool                  $metered Whether this dial spends download
+     *                                       quota upstream. On a local
+     *                                       timeout the message gains the
+     *                                       at-least-once disclosure (finding
+     *                                       036): the wait gave up, not the
+     *                                       wire, so the vendor may still
+     *                                       have registered the download.
      *
      * @return array{status:int, body:string, headers?:array<string,string|list<string>>}
      *         `headers` is the response-header map (always present on the real
@@ -2349,8 +2378,13 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *
      * @throws OpenSubtitlesException On transport/network failure or an over-cap response.
      */
-    private function httpRequest(string $method, string $url, array $headers = [], ?string $body = null): array
-    {
+    private function httpRequest(
+        string $method,
+        string $url,
+        array $headers = [],
+        ?string $body = null,
+        bool $metered = false,
+    ): array {
         if (!str_starts_with($url, 'http://') && !str_starts_with($url, 'https://')) {
             $url = self::API_BASE . ltrim($url, '/');
         }
@@ -2521,7 +2555,14 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             // (finding 026).
             $waiterAbandoned = true;
 
-            throw new OpenSubtitlesException('HTTP request timed out after ' . self::HTTP_TIMEOUT_SEC . 's');
+            // A metered dial's timeout is at-least-once quota (finding 036):
+            // the local wait gave up, the wire may not have — the vendor can
+            // still register this POST and spend the unit. Say so, so an
+            // orchestrator retrying this shape counts the spent unit.
+            throw new OpenSubtitlesException(
+                'HTTP request timed out after ' . self::HTTP_TIMEOUT_SEC . 's'
+                    . ($metered ? self::METERED_TIMEOUT_SUFFIX : ''),
+            );
         }
 
         // Authoritative single choke point: covers the real transport result
@@ -3147,12 +3188,15 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         }
 
         $blockedUntil = $this->clampLatchHorizon($until, $now, 'download-quota', $resetUtc);
-        $this->latchQuotaWindow($blockedUntil, $now);
+        // Context BEFORE the latch (finding 030): the block is armed only
+        // once every field the guard renders is assigned, so no interleaving
+        // can ever observe a latched window with unset refusal context.
         $this->quotaResetTimeUtc = self::apiFieldExcerpt($resetUtc);
         $this->quotaResetTime = self::apiFieldExcerpt($data['reset_time'] ?? null);
         $this->quotaMessage = self::withoutTrailingPeriod(
             self::apiFieldExcerpt($data['message'] ?? null, self::API_MESSAGE_EXCERPT_BYTES),
-        ) ?? 'OpenSubtitles download quota exhausted';
+        ) ?? self::QUOTA_MESSAGE_FALLBACK;
+        $this->latchQuotaWindow($blockedUntil, $now);
 
         $this->logger->warning(
             'OpenSubtitles download quota exhausted until ' . gmdate('c', $blockedUntil)
@@ -3226,7 +3270,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             );
 
             throw new OpenSubtitlesQuotaExceededException(
-                (string) $this->quotaMessage . self::QUOTA_LOCAL_REFUSAL_SUFFIX,
+                ($this->quotaMessage ?? self::QUOTA_MESSAGE_FALLBACK) . self::QUOTA_LOCAL_REFUSAL_SUFFIX,
                 resetTime: $this->quotaResetTime,
                 resetTimeUtc: $this->quotaResetTimeUtc,
                 downloadsRemaining: 0,
