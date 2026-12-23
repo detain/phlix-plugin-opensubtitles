@@ -578,7 +578,9 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     private bool $enabled = false;
 
     /**
-     * Cached result of {@see self::pluginVersion()} for the process lifetime.
+     * Memoized result of {@see self::pluginVersion()} — set only once a
+     * version has actually resolved; the `'unknown'` sentinel never lands
+     * here (finding phlix-opensubtitles-037).
      */
     private static ?string $cachedPluginVersion = null;
 
@@ -721,11 +723,17 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     /**
      * This plugin's own version, read from its `plugin.json` manifest.
      *
-     * The result is cached for the process lifetime. Never throws — it runs from
-     * inside header construction on every request.
+     * Only a *resolved* version memoizes (finding phlix-opensubtitles-037):
+     * `'unknown'` is a failure verdict, not a fact about the plugin, so it is
+     * returned uncached and the next call re-attempts the read. One transient
+     * `is_readable()`/`file_get_contents()` miss — a boot race, a momentary
+     * permissions blip — must not pin `Phlix-Plugin-OpenSubtitles/unknown`
+     * into the User-Agent for the process lifetime; that string is the ToS
+     * contact identity. Never throws — it runs from inside header construction
+     * on every request.
      *
      * @return string The manifest's `version` field, or `'unknown'` if the file
-     *         is missing, unreadable, or malformed.
+     *         is missing, unreadable, or malformed on this call.
      *
      * @since 0.3.2
      */
@@ -754,7 +762,12 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             }
         }
 
-        return self::$cachedPluginVersion = $version;
+        // Cache success only; a sentinel return re-attempts on the next call.
+        if ($version !== 'unknown') {
+            self::$cachedPluginVersion = $version;
+        }
+
+        return $version;
     }
 
     /**

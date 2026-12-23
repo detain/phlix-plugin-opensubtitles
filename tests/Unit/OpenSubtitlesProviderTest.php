@@ -6292,6 +6292,113 @@ final class OpenSubtitlesProviderTest extends TestCase
         }
     }
 
+    /**
+     * Finding phlix-opensubtitles-037: `unknown` is a failure verdict, not a
+     * fact about the plugin, so it must never be memoized. One unlucky first
+     * call — a boot race, a momentary permissions blip — used to pin
+     * `Phlix-Plugin-OpenSubtitles/unknown` into the User-Agent for the whole
+     * process lifetime, which is the ToS contact identity and the string
+     * support triage reads. Red-first shape: first call under an unreadable
+     * manifest, second under a readable one, and the second must report the
+     * real version.
+     */
+    public function test_plugin_version_read_miss_is_not_memoized_and_recovers_next_call(): void
+    {
+        $manifestPath = dirname(__DIR__, 2) . '/plugin.json';
+        $originalMode = fileperms($manifestPath);
+        $this->assertIsInt($originalMode);
+
+        /** @var array<string, mixed> $manifest */
+        $manifest = json_decode((string) file_get_contents($manifestPath), true);
+        $manifestVersion = $manifest['version'];
+        $this->assertIsString($manifestVersion);
+
+        $cached = new \ReflectionProperty(OpenSubtitlesProvider::class, 'cachedPluginVersion');
+        $cached->setAccessible(true);
+        $pluginVersion = new \ReflectionMethod(OpenSubtitlesProvider::class, 'pluginVersion');
+        $pluginVersion->setAccessible(true);
+
+        try {
+            $cached->setValue(null, null);
+            chmod($manifestPath, 0o000);
+            clearstatcache(true, $manifestPath);
+
+            if (is_readable($manifestPath)) {
+                // Unreachable for an unprivileged user; guards against a false
+                // green wherever the suite runs as root.
+                $this->markTestSkipped('cannot make plugin.json unreadable for this user');
+            }
+
+            $this->assertSame(
+                'unknown',
+                $pluginVersion->invoke(null),
+                'an unreadable manifest still degrades to the sentinel — it must never throw',
+            );
+            $this->assertNull(
+                $cached->getValue(),
+                'a transient read miss must not be stored: caching the sentinel is what makes it permanent',
+            );
+
+            chmod($manifestPath, $originalMode);
+            clearstatcache(true, $manifestPath);
+
+            $this->assertSame(
+                $manifestVersion,
+                $pluginVersion->invoke(null),
+                'the next call re-attempts the read and reports the real version',
+            );
+        } finally {
+            chmod($manifestPath, $originalMode);
+            clearstatcache(true, $manifestPath);
+            $cached->setValue(null, null);
+        }
+    }
+
+    /**
+     * The other arm of finding phlix-opensubtitles-037: a manifest that parses
+     * as garbage is also a failure verdict, and a plugin updated in place can
+     * go malformed-then-well-formed. Only a resolved version is worth
+     * caching, so this arm re-attempts too.
+     */
+    public function test_plugin_version_malformed_manifest_is_not_memoized(): void
+    {
+        $manifestPath = dirname(__DIR__, 2) . '/plugin.json';
+        $originalContent = file_get_contents($manifestPath);
+        $this->assertIsString($originalContent);
+
+        /** @var array<string, mixed> $manifest */
+        $manifest = json_decode($originalContent, true);
+        $manifestVersion = $manifest['version'];
+        $this->assertIsString($manifestVersion);
+
+        $cached = new \ReflectionProperty(OpenSubtitlesProvider::class, 'cachedPluginVersion');
+        $cached->setAccessible(true);
+        $pluginVersion = new \ReflectionMethod(OpenSubtitlesProvider::class, 'pluginVersion');
+        $pluginVersion->setAccessible(true);
+
+        try {
+            $cached->setValue(null, null);
+            file_put_contents($manifestPath, '{ invalid json }');
+
+            $this->assertSame('unknown', $pluginVersion->invoke(null));
+            $this->assertNull(
+                $cached->getValue(),
+                'a malformed manifest is a failure verdict and must not be memoized',
+            );
+
+            file_put_contents($manifestPath, $originalContent);
+
+            $this->assertSame(
+                $manifestVersion,
+                $pluginVersion->invoke(null),
+                'once the manifest parses, the same call reports the real version',
+            );
+        } finally {
+            file_put_contents($manifestPath, $originalContent);
+            $cached->setValue(null, null);
+        }
+    }
+
     public function test_ensure_enabled_throws_when_provider_not_enabled(): void
     {
         $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
