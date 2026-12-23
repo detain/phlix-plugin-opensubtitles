@@ -303,6 +303,37 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     private const MAX_SESSION_TOKEN_LEN = 2048;
 
     /**
+     * Hard cap (bytes) on the length of a response-supplied step-2 download
+     * link admitted for fetching ({@see downloadRaw()}).
+     *
+     * A real v1 link is a signed CDN URL of a few hundred bytes, so 2048 sits
+     * above any honest shape and far below a payload. The link arrives in the
+     * response body with no upstream length bound, so without a gate here a
+     * compromised-but-trusted host hands an arbitrarily long byte blob to the
+     * request line, to the per-host client-map key derived from it, and to
+     * every failure surface that names it (finding 013). An oversized link
+     * fails loud at admission — never truncated into a fetchable prefix, never
+     * dialed. The cap mirrors {@see MAX_SESSION_TOKEN_LEN}: the same absurd-
+     * payload belt on the other response-supplied string this plugin dials.
+     *
+     * @since 0.6.0
+     */
+    private const MAX_DOWNLOAD_LINK_BYTES = 2048;
+
+    /**
+     * Byte budget for a request URL interpolated into a log line or exception
+     * message ({@see requestHost()}, {@see httpRequest()}).
+     *
+     * Distinct from the admission cap above: a link that PASSES that gate (and
+     * any URL reaching these failure arms from another leg) is still only ever
+     * NAMED under this budget, so the raw value can never pad a failure
+     * surface to its own length however it got there (finding 013).
+     *
+     * @since 0.6.0
+     */
+    private const URL_EXCERPT_BYTES = 256;
+
+    /**
      * Longest local refusal ONE provider-supplied window may buy: both the
      * 429 `Retry-After` latch ({@see rememberRateWindow()}) and the exhausted
      * quota latch ({@see rememberQuotaWindow()}) are clamped to this horizon.
@@ -2008,7 +2039,8 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *
      * @throws OpenSubtitlesQuotaExceededException When the download quota is exhausted.
      * @throws OpenSubtitlesException When the download otherwise fails, including
-     *         a non-positive `$fileId`, an untrusted link host, or a non-HTTPS link.
+     *         a non-positive `$fileId`, an untrusted link host, a non-HTTPS
+     *         link, or a link over {@see MAX_DOWNLOAD_LINK_BYTES}.
      *
      * @since 0.1.0
      */
@@ -2157,6 +2189,24 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         // trust domain (a response-supplied target must never become a
         // general egress primitive), and never send consumer credentials
         // cross-origin ({@see foreignOriginHeaders()}).
+        //
+        // The length gate runs FIRST (finding 013): the link is admitted
+        // with no upstream length bound, so an oversized value is a payload,
+        // not a URL — it must never reach the request line, the per-host
+        // client-map key, or any later parse of it. The refusal names only
+        // the byte count, never the bytes themselves.
+        if (strlen($link) > self::MAX_DOWNLOAD_LINK_BYTES) {
+            $this->logger->error(
+                'OpenSubtitles download link rejected: exceeds the ' . self::MAX_DOWNLOAD_LINK_BYTES
+                . '-byte admission cap (' . strlen($link) . ' bytes)',
+            );
+
+            throw new OpenSubtitlesException(
+                'OpenSubtitles download link is too long to fetch: it exceeds the '
+                . self::MAX_DOWNLOAD_LINK_BYTES . '-byte admission cap; refusing the fetch',
+            );
+        }
+
         if (!str_starts_with($link, 'https://')) {
             $this->logger->error('OpenSubtitles download link rejected: not an HTTPS URL');
 
@@ -2492,9 +2542,13 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
                 // rejecting a malformed response-supplied URL, e.g. — must
                 // not breach the single declared class (finding 037):
                 // convert it with the message shape of the error-callback
-                // arm below, keeping the original in the chain.
+                // arm below, keeping the original in the chain. The message
+                // is excerpted (finding 013): psr7 embeds the raw URL in it,
+                // and a response-supplied URL must never pad the failure
+                // surface to its own length.
                 throw new OpenSubtitlesException(
-                    'HTTP request failed: ' . $syncThrow->getMessage(),
+                    'HTTP request failed: '
+                    . self::safeMessageExcerpt($syncThrow->getMessage(), self::URL_EXCERPT_BYTES),
                     0,
                     $syncThrow,
                 );
@@ -2540,8 +2594,11 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         }
 
         if ($state['error'] instanceof Throwable) {
+            // Excerpted like the synchronous arm above (finding 013): a
+            // transport error may carry the request URL in its message.
             throw new OpenSubtitlesException(
-                'HTTP request failed: ' . $state['error']->getMessage(),
+                'HTTP request failed: '
+                . self::safeMessageExcerpt($state['error']->getMessage(), self::URL_EXCERPT_BYTES),
                 0,
                 $state['error'],
             );
@@ -3379,6 +3436,9 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * carry the same name, folded.
      *
      * @throws OpenSubtitlesException When the URL carries no host to verify.
+     *     The raw URL is named only through {@see safeMessageExcerpt()}
+     *     (finding 013): a response-supplied URL must never pad a failure
+     *     surface to its own length or forge log lines through it.
      *
      * @since 0.6.0
      */
@@ -3386,7 +3446,10 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     {
         $host = parse_url($url, PHP_URL_HOST);
         if (!is_string($host) || $host === '') {
-            throw new OpenSubtitlesException('HTTP request URL carries no host to verify: ' . $url);
+            throw new OpenSubtitlesException(
+                'HTTP request URL carries no host to verify: '
+                . self::safeMessageExcerpt($url, self::URL_EXCERPT_BYTES),
+            );
         }
 
         return strtolower($host);

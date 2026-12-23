@@ -2047,6 +2047,18 @@ final class OpenSubtitlesProviderTest extends TestCase
         return $value + 3;
     }
 
+    /**
+     * Byte budget a request URL may occupy once interpolated into a failure
+     * surface ({@see URL_EXCERPT_BYTES} + the '...' truncation marker).
+     */
+    private static function urlExcerptBudget(): int
+    {
+        $value = (new \ReflectionClassConstant(OpenSubtitlesProvider::class, 'URL_EXCERPT_BYTES'))->getValue();
+        self::assertIsInt($value);
+
+        return $value + 3;
+    }
+
     private function privateProperty(OpenSubtitlesProvider $provider, string $name): mixed
     {
         return (new \ReflectionProperty(OpenSubtitlesProvider::class, $name))->getValue($provider);
@@ -6220,6 +6232,193 @@ final class OpenSubtitlesProviderTest extends TestCase
             $this->assertSame("body-{$index}", $download->content, "trusted link '{$link}' must be fetched");
             $this->assertSame($link, $history[1]['url']);
         }
+    }
+
+    /**
+     * Finding 013: the step-2 link is response-supplied and arrives with no
+     * upstream length bound, so a compromised-but-trusted host can hand this
+     * plugin megabytes of scrub-free bytes. The admission gate refuses an
+     * oversized link LOUDLY before it reaches the request line, the per-host
+     * client-map key, or any later parse — and the refusal names only the
+     * byte count, never the bytes: a 10 KiB adversarial link must leave both
+     * the exception message and every log line single-line bounded, far
+     * under the payload's own length.
+     */
+    public function test_oversized_download_link_is_refused_at_admission_without_dialing(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $logger = $this->levelRecorder();
+
+        $cap = self::downloadLinkByteCap();
+        $link = 'https://dl.opensubtitles.org/download/src/' . str_repeat('a', 10_240);
+        $this->assertGreaterThan($cap, strlen($link), 'the fixture must overshoot the admission cap');
+
+        $history = [];
+        $this->installFakeTransport($provider, [
+            self::response(200, (string) json_encode(['link' => $link, 'file_name' => 'movie.srt'])),
+            self::response(200, 'subtitle body'),
+        ], $history);
+
+        $provider->onEnable($this->containerFor($logger));
+
+        $thrown = null;
+        try {
+            $provider->downloadRaw(998877);
+        } catch (OpenSubtitlesException $e) {
+            $thrown = $e;
+        }
+
+        $this->assertNotNull($thrown, 'a link past the admission cap must be refused');
+        $this->assertStringContainsString('too long', $thrown->getMessage());
+        $this->assertStringContainsString((string) $cap, $thrown->getMessage(), 'the refusal names the cap');
+        $this->assertStringNotContainsString(
+            str_repeat('a', 64),
+            $thrown->getMessage(),
+            'the refusal must never echo the oversized payload',
+        );
+        $this->assertSingleLineBounded($thrown->getMessage(), 200);
+
+        $this->assertCount(1, $history, 'only the step-1 POST happens; the oversized link must never be dialed');
+
+        $this->assertNotSame([], $logger->records, 'the admission refusal is logged');
+        foreach ($logger->records as [, $line]) {
+            $this->assertStringNotContainsString(str_repeat('a', 64), $line);
+            $this->assertSingleLineBounded($line, 200);
+        }
+    }
+
+    /**
+     * The cap is `>`, not `>=`: a link of exactly the budget (still far above
+     * any honest v1 signed-CDN URL) must pass admission and be fetched.
+     */
+    public function test_download_link_exactly_at_the_admission_cap_is_fetched(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $cap = self::downloadLinkByteCap();
+        $link = 'https://dl.opensubtitles.org/download/src/'
+            . str_repeat('a', $cap - strlen('https://dl.opensubtitles.org/download/src/'));
+        $this->assertSame($cap, strlen($link), 'the fixture must sit exactly on the cap');
+
+        $history = [];
+        $this->installFakeTransport($provider, [
+            self::response(200, (string) json_encode(['link' => $link, 'file_name' => 'movie.srt'])),
+            self::response(200, 'subtitle body'),
+        ], $history);
+
+        $provider->onEnable($this->stubContainer());
+        $download = $provider->downloadRaw(998877);
+
+        $this->assertSame('subtitle body', $download->content, 'an exactly-at-cap link is admitted and fetched');
+        $this->assertCount(2, $history);
+    }
+
+    /**
+     * Finding 013, requestHost arm: a URL that carries no host throws naming
+     * the URL — the raw value must ride safeMessageExcerpt(), so a 10 KiB
+     * adversarial URL stays bounded and single-line on the failure surface.
+     */
+    public function test_request_host_failure_excerpts_the_raw_url(): void
+    {
+        $url = 'https:///download/' . str_repeat('a', 10_240);
+
+        $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'requestHost');
+        $method->setAccessible(true);
+
+        $thrown = null;
+        try {
+            $method->invoke(null, $url);
+        } catch (OpenSubtitlesException $e) {
+            $thrown = $e;
+        }
+
+        $this->assertNotNull($thrown, 'a hostless URL must throw');
+        $prefix = 'HTTP request URL carries no host to verify: ';
+        $this->assertStringStartsWith($prefix, $thrown->getMessage());
+        $this->assertSingleLineBounded($thrown->getMessage(), strlen($prefix) + self::urlExcerptBudget());
+        $this->assertStringNotContainsString(str_repeat('a', 512), $thrown->getMessage());
+    }
+
+    /**
+     * Finding 013, parse-error wrap arm: the synchronous conversion (finding
+     * 037) embeds psr7's `Unable to parse URI: <raw url>` message — the
+     * surface must carry the excerpted form, while the original full message
+     * survives under previous(). A 10 KiB adversarial link keeps BOTH the
+     * exception and the log line within the URL excerpt budget.
+     */
+    public function test_synchronous_dial_throw_message_is_excerpted(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $logger = $this->levelRecorder();
+        $provider->onEnable($this->containerFor($logger));
+
+        $recorder = $this->installRecordingHttpClient($provider);
+        $raw = 'Unable to parse URI: https:///x' . str_repeat('a', 10_240);
+        $recorder->syncThrow = new \InvalidArgumentException($raw);
+
+        $thrown = null;
+        try {
+            $provider->searchByImdbIdRaw('tt1234567');
+        } catch (OpenSubtitlesException $e) {
+            $thrown = $e;
+        }
+
+        $this->assertNotNull($thrown);
+        $prefix = 'Search by IMDb ID failed: HTTP request failed: ';
+        $this->assertStringStartsWith($prefix, $thrown->getMessage());
+        $this->assertSingleLineBounded($thrown->getMessage(), strlen($prefix) + self::urlExcerptBudget());
+        $this->assertStringNotContainsString(str_repeat('a', 512), $thrown->getMessage());
+
+        $original = $thrown->getPrevious()?->getPrevious();
+        $this->assertInstanceOf(\InvalidArgumentException::class, $original, 'the original keeps its full message under previous()');
+        $this->assertSame($raw, $original->getMessage());
+
+        foreach ($logger->records as [, $line]) {
+            $this->assertStringNotContainsString(str_repeat('a', 512), $line);
+            $this->assertSingleLineBounded($line, strlen($prefix) + self::urlExcerptBudget() + 64);
+        }
+    }
+
+    /**
+     * Finding 013, error-callback arm: a transport error surfacing through
+     * the client's error callback shares the same message shape and the same
+     * budget — the URL it embeds is excerpted at the surface, original kept
+     * under previous().
+     */
+    public function test_transport_error_message_is_excerpted(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $provider->onEnable($this->stubContainer());
+
+        $recorder = $this->installRecordingHttpClient($provider);
+        $raw = 'Unable to parse URI: https:///x' . str_repeat('a', 10_240);
+        $recorder->pending[] = new \RuntimeException($raw);
+
+        $thrown = null;
+        try {
+            $provider->searchByImdbIdRaw('tt1234567');
+        } catch (OpenSubtitlesException $e) {
+            $thrown = $e;
+        }
+
+        $this->assertNotNull($thrown);
+        $prefix = 'Search by IMDb ID failed: HTTP request failed: ';
+        $this->assertStringStartsWith($prefix, $thrown->getMessage());
+        $this->assertSingleLineBounded($thrown->getMessage(), strlen($prefix) + self::urlExcerptBudget());
+        $this->assertStringNotContainsString(str_repeat('a', 512), $thrown->getMessage());
+
+        $original = $thrown->getPrevious()?->getPrevious();
+        $this->assertInstanceOf(\RuntimeException::class, $original);
+        $this->assertSame($raw, $original->getMessage());
+    }
+
+    private static function downloadLinkByteCap(): int
+    {
+        $value = (new \ReflectionClassConstant(OpenSubtitlesProvider::class, 'MAX_DOWNLOAD_LINK_BYTES'))->getValue();
+        self::assertIsInt($value);
+        self::assertGreaterThanOrEqual(2048, $value, 'the admission cap must stay above any honest signed-CDN URL');
+        self::assertLessThanOrEqual(10_240, $value, 'the cap must stay a URL budget, not a payload budget');
+
+        return $value;
     }
 
     /**
