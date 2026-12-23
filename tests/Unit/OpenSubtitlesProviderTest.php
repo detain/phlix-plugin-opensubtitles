@@ -5277,6 +5277,67 @@ final class OpenSubtitlesProviderTest extends TestCase
     }
 
     /**
+     * phlix-opensubtitles-021: the pool key is the CASE-FOLDED host, so the
+     * mixed-case spellings an upstream response can carry for one DNS name
+     * reuse ONE strict-TLS client. parse_url() preserves the case a URL
+     * carries, so an exact-case key made every fresh spelling a new map entry
+     * — an LRU churn that evicts live clients over capitalization, and a pool
+     * identity that disagreed with the case-folded credential decision the
+     * same host had just been given by isApiOrigin()/isTrustedDownloadLink().
+     */
+    public function test_mixed_case_spellings_of_one_host_reuse_one_strict_tls_client(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+
+        $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'httpClientFor');
+        $method->setAccessible(true);
+
+        /** @var \Workerman\Http\Client $mixed */
+        $mixed = $method->invoke($provider, 'https://CDN0.OpenSubtitles.org/download/x.srt');
+        /** @var \Workerman\Http\Client $lower */
+        $lower = $method->invoke($provider, 'https://cdn0.opensubtitles.org/download/y.srt');
+        /** @var \Workerman\Http\Client $shout */
+        $shout = $method->invoke($provider, 'https://Cdn0.Opensubtitles.ORG/download/z.srt');
+
+        $this->assertSame($mixed, $lower, 'a re-spelled host must not build a second client');
+        $this->assertSame($mixed, $shout);
+
+        $clients = self::cachedClients($provider);
+        $this->assertCount(1, $clients, 'one DNS name is one pool entry, however it is spelled');
+        $this->assertArrayHasKey('cdn0.opensubtitles.org', $clients, 'the pool key is the folded host');
+        $this->assertArrayNotHasKey('CDN0.OpenSubtitles.org', $clients, 'no exact-case key survives the fold');
+
+        // The one client is still the strict-TLS client for that identity.
+        $sslOf = static function (\Workerman\Http\Client $client): array {
+            $pool = (new \ReflectionProperty(\Workerman\Http\Client::class, '_connectionPool'))->getValue($client);
+            self::assertInstanceOf(\Workerman\Http\ConnectionPool::class, $pool);
+            $options = (new \ReflectionProperty($pool, 'options'))->getValue($pool);
+
+            return self::hashOf(self::hashOf(self::hashOf($options, 'pool options')['context'] ?? [], 'pool context')['ssl'] ?? [], 'pool ssl context');
+        };
+        $ssl = $sslOf($mixed);
+
+        $this->assertTrue(self::boolOf($ssl['verify_peer'] ?? false, 'folded-peer verify_peer'), 'the shared client verifies');
+        $this->assertTrue(self::boolOf($ssl['verify_peer_name'] ?? false, 'folded-peer verify_peer_name'));
+        $this->assertFalse(self::boolOf($ssl['allow_self_signed'] ?? true, 'folded-peer allow_self_signed'));
+        $this->assertSame('cdn0.opensubtitles.org', $ssl['peer_name'] ?? null, 'the folded name is the TLS identity');
+        $this->assertSame('cdn0.opensubtitles.org', $ssl['server_name'] ?? null, 'and the SNI name');
+
+        // LRU churn probe: re-spelling a cached host is a hit, never an
+        // eviction — flood spellings of one host across a two-entry pool.
+        $cap = self::httpClientHostCap();
+        self::dialHost($provider, 'cdn1.opensubtitles.org');
+        for ($i = 0; $i < 4 * $cap; $i++) {
+            $method->invoke($provider, 'https://CDN0.OpenSubtitles.ORG/download/' . $i . '.srt');
+        }
+
+        $clients = self::cachedClients($provider);
+        $this->assertCount(2, $clients, 'capitalization churn must not evict a live host');
+        $this->assertArrayHasKey('cdn0.opensubtitles.org', $clients);
+        $this->assertArrayHasKey('cdn1.opensubtitles.org', $clients);
+    }
+
+    /**
      * Eviction skips any host with a request in flight (the next-oldest idle
      * host goes instead); when EVERY cached host is in flight the newcomer is
      * admitted over the cap rather than tearing a live request's client away,

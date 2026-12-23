@@ -2600,12 +2600,14 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * would replay these headers to whatever host the response names.
      *
      * The host is case-folded before comparison — DNS names are
-     * case-insensitive, and BOTH trust predicates (this one and
-     * {@see isTrustedDownloadLink()}) normalize identically, so one spelling
+     * case-insensitive, and ALL THREE host-reading sites (this predicate,
+     * {@see isTrustedDownloadLink()} and {@see requestHost()}, which keys the
+     * per-host strict-TLS client pool) normalize identically, so one spelling
      * of a host can never receive a credential decision that depends on
      * which predicate consults it. (Exact-case comparison here was fail-safe
      * only while this predicate was withhold-only; symmetric normalization
-     * keeps it safe if it ever gates a grant.)
+     * keeps it safe if it ever gates a grant, and it keeps the pool's client
+     * identity in step with the decision taken for the same host.)
      */
     private static function isApiOrigin(string $url): bool
     {
@@ -3293,6 +3295,20 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     /**
      * The target host of `$url` — the key of the per-host client map.
      *
+     * The host is case-folded, which completes the normalization law the two
+     * trust predicates already obey ({@see isApiOrigin()} and
+     * {@see isTrustedDownloadLink()}): DNS names are case-insensitive, so
+     * `Api.OpenSubtitles.com` and `api.opensubtitles.com` are ONE host and
+     * must be served by ONE strict-TLS client. `parse_url()` hands back the
+     * case the URL carries and download-link hosts are upstream-supplied, so
+     * an exact-case key turns every fresh spelling of one name into a new map
+     * entry — an LRU churn that evicts live clients over a spelling, and a
+     * pool identity that disagrees with the credential decision taken for the
+     * same host a line earlier. The fold is identity-preserving for TLS:
+     * certificate name comparison is case-insensitive for DNS names and SNI
+     * hostnames are conventionally lowercase, so `peer_name`/`server_name`
+     * carry the same name, folded.
+     *
      * @throws OpenSubtitlesException When the URL carries no host to verify.
      *
      * @since 0.6.0
@@ -3304,12 +3320,17 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             throw new OpenSubtitlesException('HTTP request URL carries no host to verify: ' . $url);
         }
 
-        return $host;
+        return strtolower($host);
     }
 
     /**
      * The shared non-blocking HTTP client for the target host of `$url`,
      * created lazily with strict TLS verification ({@see strictTlsContext()}).
+     *
+     * The map key is the case-folded host ({@see requestHost()}), so every
+     * spelling of one DNS name shares ONE client — the same normalization
+     * both trust predicates apply, and the reason an upstream-supplied
+     * link cannot churn the pool by re-capitalizing a host it already knows.
      *
      * Every call stamps the host on the logical use-clock. Admitting a NEW
      * host while {@see MAX_HTTP_CLIENT_HOSTS} are cached first evicts the
