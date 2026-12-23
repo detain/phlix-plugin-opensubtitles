@@ -429,6 +429,15 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     private const API_MESSAGE_EXCERPT_BYTES = 256;
 
     /**
+     * Byte slack added to an excerpt budget when a raw value is pre-cut
+     * before it is scanned ({@see safeMessageExcerpt()}, finding 039). The
+     * collapse pass shrinks whitespace/control runs to a single space, so a
+     * window of exactly the budget can collapse below it while an honest
+     * head would not; this slack keeps honest heads filling their budget.
+     */
+    private const EXCERPT_SCAN_MARGIN = 16;
+
+    /**
      * Byte budget for a suggested subtitle filename.
      *
      * The provider reports `file_name` with no length bound and the host
@@ -1786,8 +1795,10 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         // BOM-less UTF-16 (whose ASCII half alternates NUL bytes) and ESC
         // sequences both sail through `mb_check_encoding()`, yet no SRT/ASS/VTT
         // file legitimately carries them. Reject both so the 'UTF-8' label the
-        // host trusts also means "subtitle-shaped" (finding 004).
-        if (str_contains($raw->content, "\x00") || str_contains($raw->content, "\x1B")) {
+        // host trusts also means "subtitle-shaped" (finding 004). Finding 041:
+        // one strpbrk pass takes either byte over the (up to 10 MiB) body
+        // instead of a separate str_contains scan per byte.
+        if (strpbrk($raw->content, "\0\x1B") !== false) {
             $this->logger->error('OpenSubtitles download failed: content carries NUL/ESC control bytes');
 
             throw new OpenSubtitlesException('Downloaded subtitle content carries NUL/ESC control bytes');
@@ -4195,6 +4206,21 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      */
     private static function safeMessageExcerpt(string $value, int $maxLength = 64): string
     {
+        // Finding 039: scan bounding. The collapse regex below is a pass over
+        // the WHOLE value, but the excerpt keeps only the head — a MiB-scale
+        // `message` (capped only by MAX_RESPONSE_BYTES) must not pay a full
+        // UTF-8 regex pass to have all but its first $maxLength bytes thrown
+        // away. When the raw value already exceeds the budget, pre-cut to
+        // $maxLength + margin and let only that bounded head ride downstream.
+        // A cut of the prefix is the cut of the whole whenever the window
+        // itself collapses past the budget (collapse only shrinks, and
+        // mb_strcut reads no byte past $maxLength), so an honest head yields
+        // the identical excerpt in one bounded pass; a head stuffed past the
+        // window with whitespace/control runs reads as that bounded head.
+        if (strlen($value) > $maxLength + self::EXCERPT_SCAN_MARGIN) {
+            $value = substr($value, 0, $maxLength + self::EXCERPT_SCAN_MARGIN);
+        }
+
         $collapsed = trim((string) preg_replace('/[\x00-\x1F\x7F\s]+/', ' ', $value));
 
         if (strlen($collapsed) <= $maxLength) {

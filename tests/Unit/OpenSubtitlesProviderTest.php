@@ -2504,6 +2504,84 @@ final class OpenSubtitlesProviderTest extends TestCase
     }
 
     /**
+     * Finding 039 (S-oss-028): the collapse scan must not run over a value the
+     * excerpt is going to throw away. A MiB-scale provider `message` is
+     * pre-cut to the budget plus the scan margin BEFORE the regex pass, so
+     * the scan is bounded to that one head window and the surfaced text is
+     * byte-identical to what a full pass would have produced.
+     */
+    public function test_safe_message_excerpt_pre_cuts_a_mib_value_to_its_head_window(): void
+    {
+        $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'safeMessageExcerpt');
+        $method->setAccessible(true);
+
+        $budget = 256;
+        $margin = (new \ReflectionClassConstant(OpenSubtitlesProvider::class, 'EXCERPT_SCAN_MARGIN'))->getValue();
+        $this->assertIsInt($margin);
+
+        // A head the window keeps distinct from the tail it drops: if the
+        // scan ever touched the tail, the excerpt would carry 't' bytes.
+        $value = str_repeat('h', $budget + $margin) . str_repeat('t', 1_048_576 - $budget - $margin);
+        $excerpt = $method->invoke(null, $value, $budget);
+
+        $this->assertSame(str_repeat('h', $budget) . '...', $excerpt, 'the excerpt is the bounded head only');
+        $this->assertStringNotContainsString('t', $excerpt, 'the pre-cut never scans the tail');
+    }
+
+    /**
+     * Finding 039, honest-head half: the margin exists because the collapse
+     * pass SHRINKS whitespace/control runs, so a head longer than the budget
+     * in raw bytes can still collapse under it. Such a head must survive the
+     * pre-cut whole — no truncation marker where the full pass had none.
+     */
+    public function test_safe_message_excerpt_pre_cut_keeps_a_shrinking_honest_head_whole(): void
+    {
+        $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'safeMessageExcerpt');
+        $method->setAccessible(true);
+
+        // 200 real bytes plus a control run: raw length exceeds budget+margin,
+        // the collapsed form (201 trimmed to 200) sits inside the 256 budget.
+        $value = str_repeat('a', 200) . str_repeat("\n", 100);
+        $this->assertGreaterThan(256 + 16, strlen($value), 'fixture must exceed the pre-cut window');
+
+        $excerpt = $method->invoke(null, $value, 256);
+
+        $this->assertSame(str_repeat('a', 200), $excerpt, 'an honest head fills its budget unmarked');
+    }
+
+    /**
+     * Finding 039 on the quota hot path: a MiB-scale `message` on a 4xx must
+     * yield a bounded single-line excerpt at the throw and log boundary while
+     * classification still reads the raw value (the pinned law of
+     * test_quota_4xx_message_is_excerpted_at_log_and_throw_but_classified_raw).
+     */
+    public function test_mib_quota_message_is_excerpted_once_and_bounded(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $logger = $this->levelRecorder();
+
+        $message = 'quota exceeded: ' . str_repeat('x', 1_048_576);
+        $history = [];
+        $this->installFakeTransport($provider, [
+            self::response(406, (string) json_encode(['message' => $message])),
+        ], $history);
+
+        $provider->onEnable($this->containerFor($logger));
+
+        try {
+            $provider->downloadRaw(1);
+            $this->fail('Expected OpenSubtitlesQuotaExceededException (raw-value classification).');
+        } catch (OpenSubtitlesQuotaExceededException $e) {
+            $this->assertSingleLineBounded($e->getMessage(), self::apiMessageBudget());
+            $this->assertStringStartsWith('quota exceeded: xxx', $e->getMessage());
+        }
+
+        foreach ($logger->records as [, $line]) {
+            $this->assertSingleLineBounded($line, self::apiMessageBudget() + 64);
+        }
+    }
+
+    /**
      * Assert `$value` is one line (no CR/LF/control bytes) within `$maxBytes`.
      */
     private function assertSingleLineBounded(string $value, int $maxBytes): void
