@@ -9,6 +9,13 @@
             <directory>tests</directory>
         </testsuite>
     </testsuites>
+    <!-- opensubtitles-061 (S-oss-041): this <source> census is the exact
+         denominator of the CI coverage floor. The "Enforce coverage floor"
+         step in .github/workflows/test.yml reads the cobertura line-rate
+         reported through the coverage block below, so changes here move the
+         floor: extend this census deliberately and raise COVERAGE_FLOOR in
+         the workflow in the same change. coverage.xml itself is a transient
+         artifact — gitignored, never committed. -->
     <source>
         <include>
             <directory>src</directory>
