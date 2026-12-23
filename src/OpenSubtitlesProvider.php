@@ -2392,17 +2392,20 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             // this single re-issue; a second 401 falls through to the failure
             // mapper below.
             if ($linkResponse['status'] === 401 && $this->attemptReauthAfter401($sentToken)) {
-                // Decision (finding 044): this retry leg deliberately does NOT
-                // re-run guardDownloadNotDeferred(). The guard ran moments
-                // before the first POST. A 429 during the re-auth login never
-                // throws — login() is non-throwing by its documented contract
-                // — but rememberRateWindow() inside login latches the freshly
-                // declared window, and the failed re-auth leaves sessionToken
-                // null, so attemptReauthAfter401() returns false and the
-                // re-issue is skipped: the guard-free leg therefore still
-                // never dials into a freshly declared window; a 401 itself
-                // carries no quota or rate window to arm. The pinned one-shot
-                // budget above bounds the extra request to exactly this shape.
+                // S-oss-024 (finding opensubtitles-034): re-run the deferred
+                // guard before the metered re-issue. The superseded decision
+                // 044 argued the guard-free leg was safe because a 429 during
+                // the re-auth login fails re-auth outright (login() is
+                // non-throwing, the latch arms, sessionToken stays null and
+                // the re-issue is skipped) — but that reasoning never covered
+                // the stale-token adoption branch, which returns true with no
+                // login dial at all. A window latched during this call's
+                // yields (a concurrent re-auth that both installed a fresher
+                // token and drew a 429) therefore reached the wire. Search-side
+                // symmetry: the search retry recurses into searchSubtitles(),
+                // which re-runs guardSearchNotDeferred() at the top.
+                $this->guardDownloadNotDeferred();
+
                 // Re-capture at dial time (finding phlix-opensubtitles-014):
                 // this leg sends whatever the re-auth adopted or installed.
                 $retryToken = $this->sessionToken;
@@ -2526,6 +2529,12 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
 
             throw new OpenSubtitlesException('OpenSubtitles download failed: ' . $e->getMessage(), 0, $e);
         }
+
+        // S-oss-024 (finding opensubtitles-022): remember the window BEFORE
+        // surfacing the failure, exactly like step 1 — a step-2 429 is the
+        // API declaring a rate window, and the caller's next attempt must be
+        // refused locally instead of re-dialing into it.
+        $this->rememberRateWindow($contentResponse);
 
         if ($contentResponse['status'] < 200 || $contentResponse['status'] >= 300) {
             $this->logger->error('OpenSubtitles download failed: HTTP ' . $contentResponse['status']);
@@ -3154,6 +3163,14 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * A window beyond {@see MAX_LATCH_WINDOW_SEC} is clamped to it
      * ({@see clampLatchHorizon()}), so one hostile 429 cannot park the
      * provider until restart.
+     *
+     * Origin-scoping (S-oss-024): every feed site is an API-origin dial
+     * (`login`, search, step-1 `download`) except the step-2 content leg,
+     * which dials the response-supplied link host. A link-host 429 feeds the
+     * same latch deliberately — the rate gateway fronts both hosts and the
+     * window it declares is account-wide — and the latch itself carries no
+     * origin: it only holds back future dials, so remembering a foreign-host
+     * window can never leak a credential to the host that declared it.
      *
      * @param array{status:int, body:string, headers?:array<string,string|list<string>>} $response
      *

@@ -1290,6 +1290,81 @@ final class OpenSubtitlesProviderTest extends TestCase
     }
 
     /**
+     * S-oss-024 (finding opensubtitles-034): the step-1 re-auth retry leg is a
+     * metered dial and must re-run guardDownloadNotDeferred() before posting —
+     * the symmetry the search retry already pins (its recursion re-enters
+     * guardSearchNotDeferred at the top of the method). A concurrent 429 that
+     * latches the rate window during attemptReauthAfter401()'s yield — here:
+     * the same concurrent call that installed the adopted fresher token —
+     * blocks the retry locally. The superseded "decision 044" reasoning only
+     * covered the login-429 shape, where re-auth fails outright and no retry
+     * is attempted; the adoption branch returns true without any login dial,
+     * so only the guard itself can stop the metered re-issue.
+     */
+    public function test_download_step_one_retry_re_runs_the_deferred_guard(): void
+    {
+        $provider = $this->providerWithCredentials();
+
+        $history = [];
+        $transport = function (string $method, string $url, array $headers, ?string $body) use (&$history, $provider): array {
+            $history[] = ['method' => $method, 'url' => $url, 'headers' => $headers, 'body' => $body];
+
+            if (str_ends_with($url, '/login')) {
+                $this->fail('the adoption branch must dial no login');
+            }
+
+            if (str_ends_with($url, '/download')) {
+                if (($headers['Authorization'] ?? null) === 'Bearer tok-T1') {
+                    // The concurrent call in flight on this provider, answered
+                    // during this yield: it re-authed (fresher token T2) AND
+                    // drew a 429, fed to the latch through the real
+                    // rememberRateWindow() path.
+                    $this->setPrivateProperty($provider, 'sessionToken', 'tok-T2');
+
+                    $latch = new \ReflectionMethod(OpenSubtitlesProvider::class, 'rememberRateWindow');
+                    $latch->setAccessible(true);
+                    $latch->invoke(
+                        $provider,
+                        self::response(429, '{"message":"slow down"}', ['Retry-After' => '120']),
+                    );
+
+                    return self::response(401, '{"message":"session revoked"}');
+                }
+
+                $this->fail('the retry leg must never reach the wire inside the latched window');
+            }
+
+            return self::response(200, 'unreachable');
+        };
+
+        $provider->onEnable($this->stubContainer());
+        $this->setPrivateProperty($provider, 'sessionToken', 'tok-T1');
+        $this->setPrivateProperty($provider, 'loginAttempted', true);
+
+        $property = new \ReflectionProperty(OpenSubtitlesProvider::class, 'transport');
+        $property->setAccessible(true);
+        $property->setValue($provider, $transport);
+
+        try {
+            $provider->downloadRaw(42);
+            $this->fail('Expected the latched window to block the retry leg.');
+        } catch (OpenSubtitlesException $e) {
+            $this->assertStringContainsString('Download deferred', $e->getMessage());
+        }
+
+        $downloadCalls = array_values(array_filter(
+            $history,
+            static fn (array $h): bool => str_ends_with($h['url'], '/download'),
+        ));
+        $this->assertCount(1, $downloadCalls, 'the blocked retry leg never dials');
+        $this->assertSame(
+            'tok-T2',
+            $this->privateProperty($provider, 'sessionToken'),
+            'the adoption stands; only the dial is refused',
+        );
+    }
+
+    /**
      * A transient login failure (5xx / transport throw) must NOT stay set
      * for the whole enable cycle — the next call gets one retry.
      */
@@ -1776,6 +1851,59 @@ final class OpenSubtitlesProviderTest extends TestCase
         }
 
         $this->assertCount(1, $history, 'Retry-After must be honored without dialing out');
+    }
+
+    /**
+     * S-oss-024 (finding opensubtitles-022): a 429 on the step-2 content leg
+     * is the API declaring a rate window like any other 429 — the latch must
+     * be fed BEFORE the status-band throw, so the caller's next attempt is
+     * refused locally instead of re-dialing a declared-dead window. The feed
+     * is origin-scoped to the API host (documented in the latch docblock): a
+     * link-host 429 rides the same recorder because the window the API
+     * declared is account-wide, and the download host answers with the same
+     * rate gateway.
+     */
+    public function test_download_step_two_429_feeds_the_rate_latch_before_the_throw(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+
+        $history = [];
+        $this->installFakeTransport($provider, [
+            self::response(200, (string) json_encode([
+                'link' => 'https://dl.opensubtitles.org/f.srt',
+                'file_name' => 'movie.srt',
+                'remaining' => 5,
+            ])),
+            self::response(429, '{"message":"slow down"}', ['Retry-After' => '120']),
+            // Only a caller that re-dials consumes these.
+            self::response(200, '{"data":[]}'),
+            self::response(200, 'never'),
+        ], $history);
+
+        $provider->onEnable($this->stubContainer());
+
+        try {
+            $provider->downloadRaw(42);
+            $this->fail('Expected the step-2 429 to surface as a failure.');
+        } catch (OpenSubtitlesException $e) {
+            $this->assertStringContainsString('download failed: HTTP 429', $e->getMessage());
+        }
+
+        try {
+            $provider->downloadRaw(43);
+            $this->fail('Expected the step-2-declared window to refuse the next download locally.');
+        } catch (OpenSubtitlesException $e) {
+            $this->assertStringContainsString('Download deferred', $e->getMessage());
+        }
+
+        try {
+            $provider->searchByImdbIdRaw('tt1');
+            $this->fail('Expected the step-2-declared window to defer the next search locally.');
+        } catch (OpenSubtitlesException $e) {
+            $this->assertStringContainsString('rate-limited window', $e->getMessage());
+        }
+
+        $this->assertCount(2, $history, 'step-1 plus the step-2 429; nothing re-dials into the window');
     }
 
     public function test_search_429_http_date_retry_after_defers_the_next_search(): void
