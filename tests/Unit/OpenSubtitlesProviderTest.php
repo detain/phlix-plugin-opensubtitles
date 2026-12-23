@@ -4620,6 +4620,301 @@ final class OpenSubtitlesProviderTest extends TestCase
     }
 
     // ---------------------------------------------------------------------
+    // Boundary text hygiene: strict UTF-8 + the Cf/BiDi scrub class
+    // (findings opensubtitles-010 / opensubtitles-031)
+    // ---------------------------------------------------------------------
+
+    #[DataProvider('invisibleTextProvider')]
+    public function test_scrub_control_chars_removes_the_invisible_text_class(string $raw, string $expected): void
+    {
+        $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'scrubControlChars');
+        $method->setAccessible(true);
+
+        $this->assertSame($expected, $method->invoke(null, $raw));
+    }
+
+    /** @return array<string, array{0: string, 1: string}> */
+    public static function invisibleTextProvider(): array
+    {
+        return [
+            // Finding 010/031: the Cf directional family and U+FEFF are
+            // well-formed UTF-8, so every encoding and control-BYTE gate lets
+            // them through — yet a host rendering the label reorders or hides
+            // the characters that follow. They join the scrub class.
+            'LRE U+202A' => ["a\u{202A}b", 'ab'],
+            'RLE U+202B' => ["a\u{202B}b", 'ab'],
+            'PDF U+202C' => ["a\u{202C}b", 'ab'],
+            'LRO U+202D' => ["a\u{202D}b", 'ab'],
+            'RLO U+202E' => ["a\u{202E}b", 'ab'],
+            'LRI U+2066' => ["a\u{2066}b", 'ab'],
+            'RLI U+2067' => ["a\u{2067}b", 'ab'],
+            'FSI U+2068' => ["a\u{2068}b", 'ab'],
+            'PDI U+2069' => ["a\u{2069}b", 'ab'],
+            'BOM U+FEFF' => ["a\u{FEFF}b", 'ab'],
+            'mixed run of controls' => ["a\u{202E}\u{2066}\u{FEFF}\x01b", 'ab'],
+            // The Trojan Source shape, spelled the way a hostile file_name
+            // spells it: `movie` + RLO + `exe.txt` renders as `movie` + `txt.exe`,
+            // so the extension a human reads is not the extension on disk.
+            'rlo inside a filename' => ["movie\u{202E}exe.txt", 'movieexe.txt'],
+            // The code-point branch must keep legitimate multibyte text.
+            'multibyte letters survive' => ["m\u{0105}\u{1F600}o", "m\u{0105}\u{1F600}o"],
+            // The pre-existing class stays scrubbed (finding 049).
+            'c0 del and stray c1 byte' => ["a\x00\x1F\x7F\x85b", 'ab'],
+        ];
+    }
+
+    public function test_strict_utf8_field_refuses_malformed_bytes(): void
+    {
+        $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'strictUtf8Field');
+        $method->setAccessible(true);
+
+        // The fixture the finding names: ED A0 80, the CESU-8/Java-style
+        // encoding of a lone U+D800 surrogate. It is not UTF-8 at all.
+        $loneSurrogate = "\xED\xA0\x80";
+        $this->assertFalse(
+            mb_check_encoding($loneSurrogate, 'UTF-8'),
+            'expected ED A0 80 to be invalid UTF-8 (the fixture this gate exists for)',
+        );
+
+        $this->assertNull($method->invoke(null, 'x' . $loneSurrogate . 'y'));
+        $this->assertSame('', $method->invoke(null, ''), 'the empty string is valid UTF-8');
+        $this->assertSame("\u{1F600}", $method->invoke(null, "\u{1F600}"), 'a real 4-byte char passes');
+        $this->assertSame(
+            "ok\u{202E}",
+            $method->invoke(null, "ok\u{202E}"),
+            'the encoding gate is encoding-only: removing the Cf class is scrubControlChars() work',
+        );
+    }
+
+    public function test_filter_subtitles_refuses_non_utf8_string_fields(): void
+    {
+        $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'filterSubtitles');
+        $method->setAccessible(true);
+
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $bad = "\xED\xA0\x80";
+
+        $raw = [
+            // A language that is not UTF-8 has no usable identity: the row is
+            // dropped, exactly like an empty language.
+            [
+                'id' => '1',
+                'attributes' => [
+                    'language' => "en{$bad}",
+                    'download_count' => 9,
+                    'files' => [['file_id' => 11, 'cd_number' => 1, 'file_name' => 'a.srt']],
+                ],
+            ],
+            // An id that is not UTF-8 is refused to '' (the absent-id shape).
+            [
+                'id' => "x{$bad}",
+                'attributes' => [
+                    'language' => 'en',
+                    'download_count' => 8,
+                    'files' => [['file_id' => 12, 'cd_number' => 1, 'file_name' => 'b.srt']],
+                ],
+            ],
+            // A file_name that is not UTF-8 is refused to null: the row
+            // survives on the synthesized name, never on the malformed bytes.
+            [
+                'id' => '13',
+                'attributes' => [
+                    'language' => 'en',
+                    'download_count' => 7,
+                    'files' => [['file_id' => 13, 'cd_number' => 1, 'file_name' => "movie{$bad}.srt"]],
+                ],
+            ],
+        ];
+
+        $result = self::listOfHashes($method->invoke($provider, $raw, 'srt'), 'filterSubtitles result');
+
+        // Only the malformed-LANGUAGE row is dropped (no usable identity); the
+        // malformed id and malformed file_name rows survive on refused values.
+        $this->assertCount(2, $result, 'only the malformed-language row is dropped');
+        $this->assertSame('', $result[0]['id'], 'a malformed id is refused to the absent-id shape');
+        $this->assertSame(12, $result[0]['file_id']);
+        $this->assertSame('b.srt', $result[0]['filename']);
+        $this->assertSame(13, $result[1]['file_id']);
+        $this->assertSame(
+            [['file_id' => 13, 'file_name' => null, 'cd_number' => 1]],
+            self::listOfHashes($result[1]['files'] ?? null, 'files rows'),
+            'a malformed file_name is refused to null, its siblings untouched',
+        );
+        $this->assertSame('subtitle.srt', $result[1]['filename'], 'the name falls back, never half-kept');
+
+        foreach ($result as $row) {
+            foreach (['id', 'language', 'format', 'filename'] as $field) {
+                $this->assertTrue(
+                    mb_check_encoding(self::stringOf($row[$field], "field {$field}"), 'UTF-8'),
+                    "the parsed field '{$field}' must reach the caller as valid UTF-8",
+                );
+            }
+        }
+    }
+
+    public function test_filter_subtitles_refuses_a_non_utf8_file_name_but_keeps_the_row_shape(): void
+    {
+        $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'filterSubtitles');
+        $method->setAccessible(true);
+
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $bad = "\xED\xA0\x80";
+
+        $raw = [
+            [
+                'id' => '13',
+                'attributes' => [
+                    'language' => 'en',
+                    'download_count' => 7,
+                    'files' => [
+                        ['file_id' => 13, 'cd_number' => 1, 'file_name' => "movie{$bad}.srt"],
+                        ['file_id' => 14, 'cd_number' => 2, 'file_name' => 'cd2.srt'],
+                    ],
+                ],
+            ],
+        ];
+
+        $result = self::listOfHashes($method->invoke($provider, $raw, 'srt'), 'filterSubtitles result');
+
+        $this->assertCount(1, $result);
+        $this->assertSame(
+            [
+                ['file_id' => 13, 'file_name' => null, 'cd_number' => 1],
+                ['file_id' => 14, 'file_name' => 'cd2.srt', 'cd_number' => 2],
+            ],
+            self::listOfHashes($result[0]['files'] ?? null, 'files rows'),
+            'the malformed name is refused to null while its valid sibling survives verbatim',
+        );
+        $this->assertSame('subtitle.srt', $result[0]['filename'], 'the name falls back to the synthesized default');
+        $this->assertSame('srt', $result[0]['format'], 'the format falls back to the preferred format');
+    }
+
+    public function test_search_fails_loud_on_a_body_with_a_lone_surrogate_escape(): void
+    {
+        // The transport-level first line of defense, pinned so it cannot move
+        // silently: json_decode() refuses a lone \ud800 escape (and raw
+        // ED A0 80 bytes) outright, so a malformed body is a FAILURE and never
+        // a result row. filterSubtitles()'s field gate is the second,
+        // transport-independent line the tests above exercise directly.
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $history = [];
+        $this->installFakeTransport($provider, [
+            self::response(
+                200,
+                '{"data":[{"id":"1","attributes":{"language":"en' . '\ud800' . '","files:'
+                . '{"file_id":1,"cd_number":1,"file_name":"a.srt"}}]}}',
+            ),
+        ], $history);
+
+        $provider->onEnable($this->stubContainer());
+
+        $this->expectException(OpenSubtitlesException::class);
+        $this->expectExceptionMessageMatches('/not a valid JSON envelope/');
+
+        $provider->searchByImdbIdRaw('tt1234567');
+    }
+
+    public function test_contract_search_scrubs_directional_controls_from_candidate_labels(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $history = [];
+        $this->installFakeTransport($provider, [
+            self::response(200, (string) json_encode([
+                'data' => [
+                    [
+                        'id' => '1',
+                        'attributes' => [
+                            'language' => "en\u{202E}",
+                            'download_count' => 5,
+                            'files' => [
+                                ['file_id' => 101, 'cd_number' => 1, 'file_name' => "movie\u{202E}exe.txt"],
+                            ],
+                        ],
+                    ],
+                    // A language that is nothing but a directional control
+                    // scrubs empty — no usable identity, so the row goes.
+                    [
+                        'id' => '2',
+                        'attributes' => [
+                            'language' => "\u{202E}",
+                            'download_count' => 9,
+                            'files' => [['file_id' => 102, 'cd_number' => 1, 'file_name' => 'x.srt']],
+                        ],
+                    ],
+                ],
+            ])),
+        ], $history);
+
+        $provider->onEnable($this->stubContainer());
+        $candidates = $provider->searchByImdbId('tt1234567', ['en']);
+
+        $this->assertCount(1, $candidates);
+        $this->assertSame('en', $candidates[0]->language);
+        $this->assertSame('movieexe.txt', $candidates[0]->releaseName);
+        $this->assertTrue(mb_check_encoding($candidates[0]->releaseName, 'UTF-8'));
+    }
+
+    public function test_raw_download_scrubs_directional_controls_from_the_reported_name(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $history = [];
+        $this->installFakeTransport($provider, [
+            self::response(200, (string) json_encode([
+                'link' => 'https://dl.opensubtitles.org/download/src/upload/12345.srt',
+                'file_name' => "movie\u{202E}exe.txt",
+            ])),
+            self::response(200, "1\n00:00:01,000 --> 00:00:02,000\nHi.\n"),
+        ], $history);
+
+        $provider->onEnable($this->stubContainer());
+        $raw = $provider->downloadRaw(998877);
+
+        $this->assertSame('movieexe.txt', $raw->fileName);
+    }
+
+    public function test_download_fails_loud_when_cue_text_carries_a_directional_control(): void
+    {
+        // Red-first fixture on the third surface the finding names: the RLO
+        // sits before the visible text, so the line renders reversed. It is
+        // valid UTF-8 and carries no control BYTE, so neither the encoding
+        // gate nor the NUL/ESC gate can see it.
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $history = [];
+        $this->installFakeTransport($provider, [
+            $this->linkResponse(),
+            self::response(200, "1\n00:00:01,000 --> 00:00:02,000\n\u{202E}evil.srt\n"),
+        ], $history);
+
+        $provider->onEnable($this->stubContainer());
+
+        $this->expectException(OpenSubtitlesException::class);
+        $this->expectExceptionMessageMatches('/directional formatting controls/');
+
+        $provider->download(self::candidate('998877', 'en', 'srt', 'rel'));
+    }
+
+    public function test_download_accepts_a_leading_byte_order_mark_in_cue_text(): void
+    {
+        // The documented carve-out beside the gate above: U+FEFF is stripped
+        // from labels and filenames but is legitimate at the head of a
+        // subtitle file, so the cue-text refusal is the directional family
+        // only — refusing a BOM would reject real uploads.
+        $content = "\u{FEFF}1\n00:00:01,000 --> 00:00:02,000\nHi.\n";
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY, format: 'srt');
+        $history = [];
+        $this->installFakeTransport($provider, [
+            $this->linkResponse(),
+            self::response(200, $content),
+        ], $history);
+
+        $provider->onEnable($this->stubContainer());
+        $file = $provider->download(self::candidate('998877', 'en', 'srt', 'rel'));
+
+        $this->assertSame($content, $file->content, 'the payload travels verbatim, BOM included');
+        $this->assertSame('UTF-8', $file->encoding);
+    }
+
+    // ---------------------------------------------------------------------
     // Shared SubtitleSourceInterface contract (Wave 3 F3)
     // ---------------------------------------------------------------------
 

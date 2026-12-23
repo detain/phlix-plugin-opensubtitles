@@ -440,6 +440,41 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     private const FILENAME_MAX_BYTES = 200;
 
     /**
+     * The invisible-text scrub class, in CODE POINTS.
+     *
+     * The C0 controls, DEL and the C1 controls are the bytes a label must
+     * never carry (finding 049). The Cf directional formatting controls join
+     * them here (finding 010): U+202A-U+202E (LRE/RLE/PDF/LRO/RLO),
+     * U+2066-U+2069 (the isolates) and U+FEFF (BOM / zero-width no-break
+     * space). That family is the hazard the encoding gates cannot see — it is
+     * perfectly well-formed UTF-8, so it survives every validity check and
+     * every byte-class scan — yet a host rendering the label reorders or hides
+     * the characters that follow it. A name the vendor reports as `movie` +
+     * U+202E + `exe.txt` displays as `movie` + `txt.exe`: the Trojan Source
+     * shape, in a filename the host then joins into a storage path. No
+     * subtitle label legitimately names a directional control, so they are
+     * removed rather than escaped.
+     *
+     * Applied only to input already known to be valid UTF-8
+     * ({@see scrubControlChars()}); the byte-wise fallback for foreign-encoded
+     * input deliberately does not carry this class, because in a non-UTF-8
+     * payload the individual bytes of these sequences are legitimate.
+     */
+    private const INVISIBLE_TEXT_PATTERN =
+        '#[\x{00}-\x{1F}\x{7F}\x{80}-\x{9F}\x{202A}-\x{202E}\x{2066}-\x{2069}\x{FEFF}]+#u';
+
+    /**
+     * The directional subset of {@see self::INVISIBLE_TEXT_PATTERN}, for
+     * payloads where the full class is NOT a valid refusal test.
+     *
+     * Downloaded cue text legitimately carries C0 whitespace (newlines, tabs)
+     * and may legitimately open with a U+FEFF byte order mark, so only the
+     * embedding/override/isolate controls are grounds to refuse a subtitle
+     * body ({@see download()}). Labels and filenames get the wider class.
+     */
+    private const DIRECTIONAL_CONTROL_PATTERN = '#[\x{202A}-\x{202E}\x{2066}-\x{2069}]#u';
+
+    /**
      * Joined onto the remembered (period-free) quota message when a download
      * is refused locally inside an exhausted quota window, e.g. "You have
      * downloaded your allowed 20 subtitles for 24h; not retried locally until
@@ -1731,6 +1766,26 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             throw new OpenSubtitlesException('Downloaded subtitle content carries NUL/ESC control bytes');
         }
 
+        // Third shape gate (finding 010): the Cf directional controls are
+        // well-formed UTF-8 and carry no control BYTE, so both gates above let
+        // them through, yet burned-in subtitle text is rendered by humans and
+        // no SRT/ASS/VTT file legitimately embeds an embedding/override/isolate
+        // control — ASS spells direction with its own override tags. A payload
+        // carrying one is a Trojan Source shape written into the file a host
+        // then displays and stores, so it is refused rather than scrubbed: cue
+        // text is the vendor's words, and silently deleting code points from it
+        // would rewrite what the subtitle says. (U+FEFF is deliberately NOT
+        // refused here — a leading byte order mark is legitimate in a subtitle
+        // file; labels and filenames get it removed by the wider class in
+        // scrubControlChars().)
+        if (preg_match(self::DIRECTIONAL_CONTROL_PATTERN, $raw->content) === 1) {
+            $this->logger->error('OpenSubtitles download failed: content carries directional formatting controls');
+
+            throw new OpenSubtitlesException(
+                'Downloaded subtitle content carries directional formatting controls',
+            );
+        }
+
         return new SubtitleFile(
             language: $language,
             format: $format,
@@ -2357,7 +2412,13 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         if (is_string($data['file_name'] ?? null)) {
             $base = str_replace(['/', '\\'], '', basename(trim($data['file_name'])));
             $reported = self::capFilenameBytes(self::scrubControlChars($base));
-            if ($reported !== '') {
+            // Strict-UTF-8 boundary (finding 010), applied AFTER the scrub
+            // because the byte-wise fallback branch of scrubControlChars() only
+            // removes control bytes and can leave a foreign-encoded payload's
+            // invalid sequences standing. A reported name that is not
+            // well-formed UTF-8 is refused to the synthesized default — never
+            // half-kept — so the public DTO field is always renderable.
+            if ($reported !== '' && self::strictUtf8Field($reported) !== null) {
                 $fileName = $reported;
             }
         }
@@ -3870,9 +3931,16 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
                     continue;
                 }
 
+                // Strict-UTF-8 boundary (finding 010): a `file_name` whose bytes
+                // are not well-formed UTF-8 is refused to null — the same
+                // absent-name shape the non-string branch already produces — so
+                // no filename reaches a label, a path suggestion or the format
+                // derivation carrying bytes that cannot be rendered.
                 $files[] = [
                     'file_id' => $rawFile['file_id'],
-                    'file_name' => is_string($rawFile['file_name'] ?? null) ? $rawFile['file_name'] : null,
+                    'file_name' => is_string($rawFile['file_name'] ?? null)
+                        ? self::strictUtf8Field($rawFile['file_name'])
+                        : null,
                     'cd_number' => is_int($rawFile['cd_number'] ?? null) ? $rawFile['cd_number'] : 1,
                 ];
             }
@@ -3886,6 +3954,10 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             $featureDetails = is_array($attributes['feature_details'] ?? null) ? $attributes['feature_details'] : [];
 
             $primaryFile = $files[0];
+            // Both inherit the `file_name` strict-UTF-8 gate above: the name is
+            // either a validated string or the synthesized fallback, and the
+            // format is derived from the validated string or the whitelisted
+            // preferred format.
             $filename = $primaryFile['file_name'] ?? "subtitle.{$preferredFormat}";
             $format = self::formatFromFilename($primaryFile['file_name']) ?? $preferredFormat;
             $languageRaw = $attributes['language'] ?? null;
@@ -3893,10 +3965,12 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             // pass an emptiness check yet reach host language filters as a
             // code that never equals 'en'.
             $languageCode = is_string($languageRaw) ? trim($languageRaw) : '';
-            if ($languageCode === '') {
+            if ($languageCode === '' || self::strictUtf8Field($languageCode) === null) {
                 // Parse-boundary fail-fast: a result without a usable language
                 // is skipped, never relabeled a default — a fabricated 'en'
-                // would pass host language filters with wrong-language text.
+                // would pass host language filters with wrong-language text,
+                // and a non-UTF-8 code (finding 010) would reach them as bytes
+                // no host can render. Both are refused, not repaired.
                 continue;
             }
 
@@ -3912,6 +3986,10 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
                 is_int($idRaw) => (string) $idRaw,
                 default => '',
             };
+            // Strict-UTF-8 boundary (finding 010): a malformed id is refused to
+            // '' — the value an absent id already yields — so the identifier a
+            // host may log or key on is always renderable.
+            $subtitleId = self::strictUtf8Field($subtitleId) ?? '';
 
             $results[] = [
                 'id' => $subtitleId,
@@ -4277,6 +4355,10 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             // candidate label. Required fields fail closed — a language or
             // format that is nothing but unrenderable bytes carries no usable
             // identity, so the row is dropped the same way a zero file_id is.
+            // The Cf directional controls scrub to nothing here too (finding
+            // 010), and every string field arrives strict-UTF-8: the encoding
+            // gate lives once, at the boundary in filterSubtitles(), which is
+            // the only producer of these rows.
             $language = self::scrubRequiredField($row['language']);
             $format = self::scrubRequiredField($row['format']);
             if ($language === null || $format === null) {
@@ -4434,18 +4516,25 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     }
 
     /**
-     * Strip the un-renderable bytes from a provider-supplied label: the C0
-     * controls (including NUL), DEL, and the C1 controls (the family a naive
+     * Strip the un-renderable code points from a provider-supplied label: the
+     * C0 controls (including NUL), DEL, the C1 controls (the family a naive
      * 0x00-0x1F class silently lets through — a stray 0x85 NEL and DEL both
-     * survive such a scrub, finding 049).
+     * survive such a scrub, finding 049), and the Cf directional formatting
+     * controls plus U+FEFF (finding 010: U+202A-U+202E, U+2066-U+2069, U+FEFF —
+     * the Trojan Source family, which is well-formed UTF-8 and so survives
+     * every encoding gate while reordering or hiding what follows it in any
+     * host that renders the label). See {@see self::INVISIBLE_TEXT_PATTERN}.
      *
      * A payload that is valid UTF-8 is scrubbed in CODE-POINT space (the /u
      * modifier), so a legitimate multi-byte letter (U+0105 'ą', whose bytes
      * would collide with a raw 0x85 byte-scan) is preserved and only the true
-     * U+0080-U+009F C1 controls are removed. A payload that is not valid
+     * control code points are removed. A payload that is not valid
      * UTF-8 falls back to a byte-wise scan — the raw 0x80-0x9F bytes are the
      * very garbage the finding names, and there is no character claim to
-     * honor in foreign-encoded input.
+     * honor in foreign-encoded input. The directional Cf class is code-point
+     * space only: in a non-UTF-8 payload the bytes that make up such a
+     * sequence (0xE2, 0x80, 0xAE...) are legitimate characters of whatever
+     * foreign encoding, so the byte fallback scrubs controls alone.
      *
      * @param string $value Raw provider/config string (any encoding).
      *
@@ -4458,7 +4547,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         }
 
         if (mb_check_encoding($value, 'UTF-8')) {
-            return (string) preg_replace('#[\x{00}-\x{1F}\x{7F}\x{80}-\x{9F}]+#u', '', $value);
+            return (string) preg_replace(self::INVISIBLE_TEXT_PATTERN, '', $value);
         }
 
         return (string) preg_replace('#[\x00-\x1F\x7F\x80-\x9F]+#', '', $value);
@@ -4479,6 +4568,43 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         $scrubbed = self::scrubControlChars($value);
 
         return $scrubbed !== '' ? $scrubbed : null;
+    }
+
+    /**
+     * Enforce strict UTF-8 on one parsed string field, failing closed to null
+     * when the bytes are not well-formed UTF-8 (finding 010).
+     *
+     * The law: every string this plugin takes from a provider response and
+     * hands onward — a candidate `id`, `language`, `filename`, a per-file
+     * `file_name` — must pass `mb_check_encoding($value, 'UTF-8')` at the
+     * parse boundary, so no consumer downstream has to re-derive that
+     * guarantee from the transport layer.
+     *
+     * REJECT, not transcode (the choice the acceptance leaves open, settled
+     * here): `mb_convert_encoding()` would rewrite the offending bytes into
+     * U+FFFD replacement characters and hand the host a label that presents as
+     * clean while naming nothing real — a silently wrong subtitle language or
+     * a filename whose visible text no longer matches what the vendor
+     * reported. A rejected field instead falls closed the way every other
+     * unusable field at this boundary already does: the row is dropped, or the
+     * name is synthesized from the format. Nothing partial is persisted.
+     *
+     * This is deliberately a redundant check on today's path — `json_decode()`
+     * already refuses a body carrying malformed UTF-8 (and a lone surrogate
+     * escape), which `searchSubtitles()` surfaces as a failure rather than an
+     * empty result. Redundancy is the point: the guarantee must live at the
+     * field boundary we own, not in an undocumented strictness of the JSON
+     * layer that a future flag (`JSON_INVALID_UTF8_IGNORE`,
+     * `JSON_INVALID_UTF8_SUBSTITUTE`) or a second ingest path could quietly
+     * switch off.
+     *
+     * @param string $value Raw parsed string field.
+     *
+     * @return string|null The value unchanged when it is valid UTF-8, else null.
+     */
+    private static function strictUtf8Field(string $value): ?string
+    {
+        return mb_check_encoding($value, 'UTF-8') ? $value : null;
     }
 
     /**
