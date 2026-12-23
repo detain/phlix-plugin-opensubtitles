@@ -349,6 +349,23 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     private const URL_EXCERPT_BYTES = 256;
 
     /**
+     * Longest digit run accepted as an IMDb ID at the request boundary
+     * ({@see canonicalImdbId()}).
+     *
+     * Real IMDb IDs are 7-8 digits and the grammar already pads to a 7-digit
+     * floor, so 13 is generous headroom for any future id while staying far
+     * below an absurd payload. The regex alone accepts a digit run of ANY
+     * length — a megabyte of digits would be left-padded verbatim into the
+     * credentialed search URL on every call — and a run that long is not an
+     * id in any spelling, so it is refused at the boundary the way
+     * {@see intOrNull()} refuses to saturate one: the digits never reach the
+     * wire, and they are never truncated into a fetchable prefix (finding 027).
+     *
+     * @since 0.6.0
+     */
+    private const MAX_IMDB_ID_DIGITS = 13;
+
+    /**
      * Longest local refusal ONE provider-supplied window may buy: both the
      * 429 `Retry-After` latch ({@see rememberRateWindow()}) and the exhausted
      * quota latch ({@see rememberQuotaWindow()}) are clamped to this horizon.
@@ -2333,7 +2350,11 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             content: $contentResponse['body'],
             format: $this->format,
             fileName: $fileName,
-            requestsUsed: is_int($data['requests'] ?? null) ? $data['requests'] : null,
+            // Finding 029: the sibling quota counter (`remaining`) rides the
+            // numeric-string boundary law through intOrNull(); a bare is_int()
+            // here reports `requests: "12"` as null while the DTO shows
+            // remaining=12, so the pair cannot be reconciled by the caller.
+            requestsUsed: self::intOrNull($data['requests'] ?? null),
             downloadsRemaining: $remaining,
             quotaMessage: self::apiFieldExcerpt($data['message'] ?? null, self::API_MESSAGE_EXCERPT_BYTES),
             resetTime: self::apiFieldExcerpt($data['reset_time'] ?? null),
@@ -3930,7 +3951,8 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * search whose empty result callers would cache as truth.
      *
      * @throws OpenSubtitlesException When `$imdbId` is not digits with an
-     *                                optional `tt` prefix.
+     *                                optional `tt` prefix, or a digit run
+     *                                longer than {@see MAX_IMDB_ID_DIGITS}.
      *
      * @since 0.6.0
      */
@@ -3938,7 +3960,15 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     {
         $trimmed = trim($imdbId);
 
-        if (preg_match('/^(?:tt)?([0-9]+)$/i', $trimmed, $matches) === 1) {
+        // Finding 027: the grammar alone accepts a digit run of ANY length, so
+        // a megabyte of digits would be padded verbatim into the credentialed
+        // search URL. A run beyond the cap is not an id in any spelling and
+        // falls through to the loud refusal below — the digits never reach the
+        // wire, and they are never truncated into a fetchable prefix.
+        if (
+            preg_match('/^(?:tt)?([0-9]+)$/i', $trimmed, $matches) === 1
+            && strlen($matches[1]) <= self::MAX_IMDB_ID_DIGITS
+        ) {
             return self::padImdbIdDigits($matches[1]);
         }
 
@@ -4438,11 +4468,22 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      */
     private static function floatOrNull(mixed $value): ?float
     {
-        return match (true) {
+        $number = match (true) {
             is_int($value) || is_float($value) => (float) $value,
             is_string($value) && is_numeric($value) => (float) $value,
             default => null,
         };
+
+        // Finding 028: is_numeric('1e999') is true while the cast yields INF,
+        // and rating/fps ride this coercion into the DTO and into sync math —
+        // an infinity there is a poison value, not a measurement. An
+        // exponent-overflow spelling reads as no value, the way every other
+        // unusable spelling does.
+        if ($number === null || !is_finite($number)) {
+            return null;
+        }
+
+        return $number;
     }
 
     /**

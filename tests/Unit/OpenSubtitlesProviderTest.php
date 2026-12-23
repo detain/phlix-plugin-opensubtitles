@@ -3214,6 +3214,9 @@ final class OpenSubtitlesProviderTest extends TestCase
             'canonical id passes through untouched' => ['tt0133093', 'tt0133093'],
             'surrounding whitespace trims' => [' 133093 ', 'tt0133093'],
             'eight digits stay intact' => ['tt12345678', 'tt12345678'],
+            // Finding 027: the cap is a ceiling, not a shrink — a run AT the
+            // limit must still pass through verbatim.
+            'thirteen digits at the cap stay intact' => ['1234567890123', 'tt1234567890123'],
         ];
     }
 
@@ -3254,6 +3257,12 @@ final class OpenSubtitlesProviderTest extends TestCase
             'mixed tail' => ['tt12a34'],
             'empty string' => [''],
             'whitespace only' => ['   '],
+            // Finding 027: the grammar accepted a digit run of ANY length, so
+            // an absurd one was left-padded verbatim into the credentialed
+            // search URL. Past the cap it is not an id in any spelling.
+            'fourteen digits over the cap' => ['12345678901234'],
+            'prefixed run over the cap' => ['tt12345678901234'],
+            'five-thousand-digit blob' => [str_repeat('9', 5_000)],
         ];
     }
 
@@ -4140,6 +4149,34 @@ final class OpenSubtitlesProviderTest extends TestCase
         }
 
         $this->assertCount(1, $history, 'the 429 body is the step-1 failure; no further dial');
+    }
+
+    /**
+     * Finding 029: `requests` must ride the same numeric-string boundary law
+     * as its sibling counter `remaining`. Under an upstream that serializes
+     * counters as strings, the DTO must report both as ints together — a
+     * bare is_int() on this leg showed remaining=5 next to requestsUsed=null,
+     * a pair no caller can reconcile.
+     */
+    public function test_download_reports_numeric_string_requests_counter_alongside_remaining(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $history = [];
+        $this->installFakeTransport($provider, [
+            self::response(200, (string) json_encode([
+                'link' => 'https://dl.opensubtitles.org/download/src/upload/12345.srt',
+                'file_name' => 'movie.srt',
+                'requests' => '12',
+                'remaining' => '5',
+            ])),
+            self::response(200, 'subtitle body'),
+        ], $history);
+
+        $provider->onEnable($this->stubContainer());
+        $download = $provider->downloadRaw(998877);
+
+        $this->assertSame(12, $download->requestsUsed, 'a numeric-string requests counter must surface as the int');
+        $this->assertSame(5, $download->downloadsRemaining, 'the sibling counter rides the same coercion');
     }
 
     // ---------------------------------------------------------------------
@@ -5418,6 +5455,15 @@ final class OpenSubtitlesProviderTest extends TestCase
             'null' => [null, null],
             'non-numeric string' => ['hello', null],
             'bool' => [true, null],
+            // Finding 028: is_numeric() is true for an exponent-overflow
+            // spelling while the cast yields INF — rating/fps must never
+            // carry an infinity into the DTO or into sync math.
+            'exponent overflow string' => ['1e999', null],
+            'negative exponent overflow string' => ['-1e999', null],
+            'INF float' => [INF, null],
+            '-INF float' => [-INF, null],
+            'NAN float' => [NAN, null],
+            'large finite string survives' => ['1e308', 1.0e+308],
         ];
     }
 
