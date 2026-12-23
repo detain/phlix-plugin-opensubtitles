@@ -3226,7 +3226,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     /**
      * The explicit strict TLS verification context for one peer host.
      *
-     * The vendored `workerman/http-client` v3.1.3 `ConnectionPool::create()`
+     * The vendored `workerman/http-client` v3.1.4 `ConnectionPool::create()`
      * defaults to `verify_peer => false`, `verify_peer_name => false`,
      * `allow_self_signed => true` — verification is OFF unless configured —
      * on the exact socket stack that carries the account password
@@ -3417,7 +3417,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     /**
      * Close an evicted client's idle keep-alive sockets now.
      *
-     * The vendored `workerman/http-client` v3.1.3 `Client` exposes no close
+     * The vendored `workerman/http-client` v3.1.4 `Client` exposes no close
      * API, so this reaches its pool's idle set the same way the pool's own
      * keepalive reaper does (`delete()` then `close()`; recycled idle
      * sockets carry no callbacks, so closing them fires nothing). Only idle
@@ -3431,6 +3431,12 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * {@see \Phlix\PluginOpenSubtitles\Tests\OpenSubtitlesProviderTest::test_close_http_client_reflection_sentinel_resolves_the_installed_vendor_internals()},
      * so a release that renames or reshapes them must redden on CI before
      * this can go silently inert.
+     *
+     * Note on the resident classpath: the sentinel runs against this repo's
+     * vendor copy, but at runtime the server's own autoloader is registered
+     * first and already carries `workerman/http-client`, so the class that
+     * actually executes is the server's vendor copy — a version split
+     * between the two locks is invisible to this repo's CI.
      *
      * @return int Number of idle sockets closed.
      *
