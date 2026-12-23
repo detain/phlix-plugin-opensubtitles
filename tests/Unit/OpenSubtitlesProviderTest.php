@@ -38,6 +38,46 @@ final class OpenSubtitlesProviderTest extends TestCase
 {
     private const TEST_API_KEY = 'test-api-key-12345';
 
+    /**
+     * S-oss-039 (findings opensubtitles-058/059): blanket static reset. The
+     * provider's test seams and hash/version memos are process-wide statics,
+     * so a test that arms one and forgets to restore must not redden its
+     * siblings — every seam and memo returns to its declared default after
+     * each test, alongside the cooperative-host pair already swept by
+     * {@see self::resetCooperativeHostStatics()}.
+     */
+    protected function tearDown(): void
+    {
+        $this->resetProviderSeamsAndMemos();
+
+        parent::tearDown();
+    }
+
+    /**
+     * Put every process-wide static back to its declared default: the
+     * cooperative-host latch and yield probe through the existing helper,
+     * then the two wait-bound overrides, the manifest-path seam and the
+     * version/hash memos.
+     */
+    private function resetProviderSeamsAndMemos(): void
+    {
+        $this->resetCooperativeHostStatics();
+
+        $pristine = [
+            'loginWaitBoundOverride' => null,
+            'requestWaitBoundOverride' => null,
+            'manifestPathOverride' => null,
+            'cachedPluginVersion' => null,
+            'movieHashMemo' => [],
+        ];
+
+        foreach ($pristine as $name => $default) {
+            $property = new \ReflectionProperty(OpenSubtitlesProvider::class, $name);
+            $property->setAccessible(true);
+            $property->setValue(null, $default);
+        }
+    }
+
     // ---------------------------------------------------------------------
     // Construction / configuration
     // ---------------------------------------------------------------------
@@ -5984,6 +6024,10 @@ final class OpenSubtitlesProviderTest extends TestCase
         // Queue NOTHING: the only delivery is the guard's own error routing.
         $seam = new \ReflectionProperty(OpenSubtitlesProvider::class, 'requestWaitBoundOverride');
         $seam->setAccessible(true);
+        $this->assertNull(
+            $seam->getValue(),
+            'the request wait-bound seam must default to null so production keeps its real bound',
+        );
         $seam->setValue(null, static fn (): int => 0);
 
         try {
@@ -6024,6 +6068,10 @@ final class OpenSubtitlesProviderTest extends TestCase
 
         $seam = new \ReflectionProperty(OpenSubtitlesProvider::class, 'requestWaitBoundOverride');
         $seam->setAccessible(true);
+        $this->assertNull(
+            $seam->getValue(),
+            'the request wait-bound seam must default to null so production keeps its real bound',
+        );
         $seam->setValue(null, static fn (): int => 0);
 
         try {
@@ -6069,6 +6117,10 @@ final class OpenSubtitlesProviderTest extends TestCase
 
         $seam = new \ReflectionProperty(OpenSubtitlesProvider::class, 'requestWaitBoundOverride');
         $seam->setAccessible(true);
+        $this->assertNull(
+            $seam->getValue(),
+            'the request wait-bound seam must default to null so production keeps its real bound',
+        );
         $seam->setValue(null, static fn (): int => 0);
 
         try {
@@ -6105,6 +6157,10 @@ final class OpenSubtitlesProviderTest extends TestCase
 
         $seam = new \ReflectionProperty(OpenSubtitlesProvider::class, 'requestWaitBoundOverride');
         $seam->setAccessible(true);
+        $this->assertNull(
+            $seam->getValue(),
+            'the request wait-bound seam must default to null so production keeps its real bound',
+        );
         $seam->setValue(null, static fn (): int => 0);
 
         try {
@@ -6162,6 +6218,10 @@ final class OpenSubtitlesProviderTest extends TestCase
 
         $seam = new \ReflectionProperty(OpenSubtitlesProvider::class, 'requestWaitBoundOverride');
         $seam->setAccessible(true);
+        $this->assertNull(
+            $seam->getValue(),
+            'the request wait-bound seam must default to null so production keeps its real bound',
+        );
         $seam->setValue(null, static fn (): int => 0);
 
         try {
@@ -8207,6 +8267,81 @@ final class OpenSubtitlesProviderTest extends TestCase
         $seam = new \ReflectionProperty(OpenSubtitlesProvider::class, 'cooperativeYieldProbe');
         $seam->setAccessible(true);
         $seam->setValue(null, null);
+    }
+
+    /**
+     * S-oss-039 poison probe (finding 058): arms every process-wide seam
+     * and memo with a sentinel and deliberately never restores them — the
+     * blanket tearDown owns the sweep from here, so this test must stay
+     * green in any run order, and the sibling below must find everything
+     * pristine again.
+     */
+    public function test_poison_probe_arms_every_seam_and_forgets_restore(): void
+    {
+        $sentinels = [
+            'loginWaitBoundOverride' => static fn (): int => 0,
+            'requestWaitBoundOverride' => static fn (): int => 0,
+            'cooperativeYieldProbe' => static fn (): bool => true,
+            'manifestPathOverride' => '/tmp/phlix-oss-poison-manifest.json',
+            'cachedPluginVersion' => '0.0.0-poison',
+            'movieHashMemo' => ['/poison' => ['size' => 0, 'hash' => 'deadbeefdeadbeef']],
+        ];
+
+        foreach ($sentinels as $name => $value) {
+            $property = new \ReflectionProperty(OpenSubtitlesProvider::class, $name);
+            $property->setAccessible(true);
+            $property->setValue(null, $value);
+            $this->assertNotNull(
+                $property->getValue(),
+                $name . ' must hold the poison sentinel while the window is open',
+            );
+        }
+
+        $latch = new \ReflectionProperty(OpenSubtitlesProvider::class, 'coopFaultReported');
+        $latch->setAccessible(true);
+        $latch->setValue(null, true);
+        $this->assertTrue(
+            $latch->getValue() === true,
+            'the coop-fault one-shot must hold the poison sentinel while the window is open',
+        );
+
+        // Deliberate: no restore. The forgotten-restore shape IS the probe.
+    }
+
+    /**
+     * S-oss-039 (finding 058): the other half of the poison probe — by the
+     * time this test runs, the blanket tearDown has swept the test above's
+     * forgotten leaks, so every seam reads null, the one-shot reads false
+     * and both memos read their declared defaults. Under --order=random
+     * the pair may swap and both still pass: isolation holds in either
+     * order.
+     */
+    public function test_blanket_reset_sweeps_a_forgotten_restore(): void
+    {
+        $pristineNulls = [
+            'loginWaitBoundOverride',
+            'requestWaitBoundOverride',
+            'cooperativeYieldProbe',
+            'manifestPathOverride',
+            'cachedPluginVersion',
+        ];
+
+        foreach ($pristineNulls as $name) {
+            $property = new \ReflectionProperty(OpenSubtitlesProvider::class, $name);
+            $property->setAccessible(true);
+            $this->assertNull($property->getValue(), $name . ' must be back to null after the sweep');
+        }
+
+        $latch = new \ReflectionProperty(OpenSubtitlesProvider::class, 'coopFaultReported');
+        $latch->setAccessible(true);
+        $this->assertFalse(
+            $latch->getValue() === true,
+            'the coop-fault one-shot must be back to false after the sweep',
+        );
+
+        $memo = new \ReflectionProperty(OpenSubtitlesProvider::class, 'movieHashMemo');
+        $memo->setAccessible(true);
+        $this->assertSame([], $memo->getValue(), 'the hash memo must be empty again after the sweep');
     }
 
     /**
