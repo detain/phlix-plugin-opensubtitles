@@ -104,6 +104,166 @@ final class OpenSubtitlesProviderTest extends TestCase
     }
 
     /**
+     * Finding phlix-opensubtitles-020: `language` was the one config string
+     * with no validation law — configure() stored any non-empty bytes and
+     * they rode to the `languages` query param verbatim at the `*Raw` legs,
+     * so junk upstream matched nothing and every raw search answered with an
+     * empty list in silence, while an arbitrarily long value inflated the
+     * request line of a credentialed dial for the life of the setting. The
+     * value is now bounded to the provider-domain token class
+     * (`/^[A-Za-z0-9_,\-]{1,64}$/`) at BOTH configuration boundaries, exactly
+     * like `format` (finding 010).
+     */
+    public function test_language_setting_is_bounded_to_the_provider_token_class(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+
+        // Well-formed codes survive untouched, including the legacy specials
+        // and the comma-separated filter the provider documents.
+        $provider->configure(['api_key' => self::TEST_API_KEY, 'language' => 'pb']);
+        $this->assertSame('pb', $provider->getLanguage());
+        $provider->configure(['api_key' => self::TEST_API_KEY, 'language' => 'en,fr']);
+        $this->assertSame('en,fr', $provider->getLanguage(), 'a CSV filter is inside the token class');
+
+        // The size bound is part of the law: 64 bytes is the longest
+        // admissible value, 65 is junk.
+        $provider->configure(['api_key' => self::TEST_API_KEY, 'language' => str_repeat('a', 64)]);
+        $this->assertSame(str_repeat('a', 64), $provider->getLanguage());
+        $provider->configure(['api_key' => self::TEST_API_KEY, 'language' => str_repeat('a', 65)]);
+        $this->assertSame('en', $provider->getLanguage(), 'the bound must be enforced, not documented');
+
+        // Junk collapses to the default instead of sticking.
+        foreach (["en\r\nX", 'en fr', 'en;drop', 'en-US!', 'ën', ' en'] as $junk) {
+            $provider->configure(['api_key' => self::TEST_API_KEY, 'language' => $junk]);
+            $this->assertSame(
+                'en',
+                $provider->getLanguage(),
+                "a value outside the token class must not stick ({$junk})",
+            );
+        }
+
+        // A non-string setting behaves like the blank it is.
+        $provider->configure(['api_key' => self::TEST_API_KEY, 'language' => ['en']]);
+        $this->assertSame('en', $provider->getLanguage());
+
+        // The constructor is a configuration boundary too.
+        $hostile = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY, language: "en\x00");
+        $this->assertSame('en', $hostile->getLanguage(), 'the constructor must parse the language too');
+    }
+
+    /**
+     * The configure→wire pin: rejected bytes must never reach the request
+     * line — the default takes the wire in their place.
+     */
+    public function test_junk_language_setting_cannot_reach_the_wire(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $provider->configure([
+            'api_key' => self::TEST_API_KEY,
+            'language' => 'CANARY junk ' . str_repeat('x', 5000),
+        ]);
+
+        $history = [];
+        $this->installFakeTransport($provider, [self::response(200, '{"data":[]}')], $history);
+        $provider->onEnable($this->stubContainer());
+
+        $this->assertSame([], $provider->searchByImdbIdRaw('tt1234567'));
+
+        $this->assertCount(1, $history, 'the raw search dials once');
+        $this->assertStringContainsString('languages=en', $history[0]['url'], 'the default takes the wire');
+        $this->assertStringNotContainsString('CANARY', $history[0]['url'], 'rejected bytes must never be sent');
+        $this->assertLessThan(200, strlen($history[0]['url']), 'the request line must stay bounded');
+    }
+
+    /**
+     * The admissible side of the same wire leg: a provider-domain code set in
+     * the settings is the fallback the `*Raw` entries send — hash search
+     * included.
+     */
+    public function test_configured_language_is_the_raw_fallback_on_the_wire(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $provider->configure(['api_key' => self::TEST_API_KEY, 'language' => 'pb']);
+
+        $history = [];
+        $this->installFakeTransport($provider, [self::response(200, '{"data":[]}')], $history);
+        $provider->onEnable($this->stubContainer());
+
+        $provider->searchByHashRaw('8e245d9679d31e12', 12909756);
+
+        $this->assertCount(1, $history);
+        $this->assertStringContainsString('languages=pb', $history[0]['url']);
+    }
+
+    /**
+     * One direction, deliberately: the setting is validated, the per-call
+     * `$language` argument of the `*Raw` legs is still sent verbatim — the
+     * law their docblocks state. Pinned so the new setting bound cannot creep
+     * into the caller-supplied code.
+     */
+    public function test_per_call_raw_language_argument_is_still_sent_verbatim(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+
+        $history = [];
+        $this->installFakeTransport($provider, [self::response(200, '{"data":[]}')], $history);
+        $provider->onEnable($this->stubContainer());
+
+        $provider->searchByImdbIdRaw('tt1234567', 'pt-BR');
+
+        $this->assertCount(1, $history);
+        $this->assertStringContainsString(
+            'languages=pt-BR',
+            $history[0]['url'],
+            'the raw leg must not run the alias table on a caller-supplied code',
+        );
+    }
+
+    /**
+     * The refusal is disclosed, not silent: the warning names the setting key
+     * and never echoes the rejected bytes. It surfaces at enable — the first
+     * moment the host logger exists, since configure() runs before onEnable().
+     */
+    public function test_rejected_language_setting_warns_naming_the_key_at_enable(): void
+    {
+        $logger = $this->warningRecorder();
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $provider->configure(['api_key' => self::TEST_API_KEY, 'language' => 'CANARY junk']);
+
+        $provider->onEnable($this->containerFor($logger));
+
+        $causes = array_values(array_filter(
+            $logger->warnings,
+            static fn (string $w): bool => str_contains($w, "'language'"),
+        ));
+        $this->assertCount(1, $causes, 'the refusal must be disclosed exactly once per enable');
+        $this->assertStringContainsString('token class', $causes[0], 'the warning must state the law it applied');
+        foreach ($logger->warnings as $warning) {
+            $this->assertStringNotContainsString('CANARY', $warning, 'the rejected value must never be echoed');
+        }
+
+        // A later enable cycle with nothing pending stays quiet.
+        $quiet = $this->warningRecorder();
+        $provider->onEnable($this->containerFor($quiet));
+        $this->assertSame([], $quiet->warnings, 'the fault is disclosed once, not every cycle');
+    }
+
+    /**
+     * A setting that passes the law logs nothing — the warning is a refusal
+     * notice, not an enable banner.
+     */
+    public function test_admissible_language_setting_logs_no_warning(): void
+    {
+        $logger = $this->warningRecorder();
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $provider->configure(['api_key' => self::TEST_API_KEY, 'language' => 'de']);
+
+        $provider->onEnable($this->containerFor($logger));
+
+        $this->assertSame([], $logger->warnings);
+    }
+
+    /**
      * Finding 010: the `format` setting is POSTed to the vendor as
      * `sub_format` on every metered download, so free-form input must never
      * reach the wire. Unknown values fall back to srt at BOTH configuration

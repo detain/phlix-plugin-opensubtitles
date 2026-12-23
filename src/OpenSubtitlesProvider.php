@@ -174,6 +174,21 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     private const DEFAULT_LANGUAGE = 'en';
 
     /**
+     * The token class a configured `language` setting must match.
+     *
+     * The setting is copied into the `languages` query param of every raw
+     * search, so it is bounded to the provider's own vocabulary — letters,
+     * digits, `_`, `-` and the `,` separator the API documents for a
+     * multi-code filter — and to 64 bytes. Anything else (an estate code with
+     * a space, control bytes, a megabyte of filler) collapses to
+     * {@see DEFAULT_LANGUAGE} at the configuration boundaries; see
+     * {@see applyLanguageSetting()} (finding phlix-opensubtitles-020).
+     *
+     * @since 0.6.0
+     */
+    private const LANGUAGE_SETTING_PATTERN = '/^[A-Za-z0-9_,\-]{1,64}$/';
+
+    /**
      * Case-folded aliases from estate BCP-47-style codes to the OpenSubtitles
      * language domain. OpenSubtitles filters by its own set (ISO 639-1 plus
      * legacy specials such as `pb` for Brazilian Portuguese); a raw `pt-BR`
@@ -435,9 +450,21 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     private ?string $password;
 
     /**
-     * Default subtitle language (ISO 639-1).
+     * Default subtitle language for the raw searches.
+     *
+     * @var non-empty-string Always inside {@see LANGUAGE_SETTING_PATTERN}:
+     *      every assignment runs through {@see applyLanguageSetting()} at the
+     *      configuration boundaries (finding phlix-opensubtitles-020).
      */
     private string $language;
+
+    /**
+     * Set when a non-empty `language` setting was refused at a configuration
+     * boundary, so the fallback is disclosed instead of silent. configure()
+     * runs before the host logger is adopted in {@see onEnable()}, which is
+     * where the notice surfaces — exactly once per fault.
+     */
+    private bool $languageFaultPending = false;
 
     /**
      * Preferred subtitle format.
@@ -649,7 +676,9 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * @param string      $apiKey    OpenSubtitles API key.
      * @param string|null $username  OpenSubtitles username (optional).
      * @param string|null $password  OpenSubtitles password (optional).
-     * @param string      $language  Default language code (ISO 639-1).
+     * @param string      $language  Default language code; only a value inside
+     *        {@see LANGUAGE_SETTING_PATTERN} survives parsing — anything else
+     *        becomes {@see DEFAULT_LANGUAGE} (see {@see applyLanguageSetting()}).
      * @param string      $format    Preferred subtitle format; only
      *        {@see ALLOWED_FORMATS} survive parsing — anything else becomes
      *        {@see DEFAULT_FORMAT} (see {@see normalizeFormat()}).
@@ -673,7 +702,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         $this->apiKey = $apiKey;
         $this->username = $username;
         $this->password = $password;
-        $this->language = $language;
+        $this->applyLanguageSetting($language);
         $this->format = self::normalizeFormat($format);
         $this->priority = $priority;
         $this->transport = $transport;
@@ -701,12 +730,11 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         $this->username = self::nonEmptyString($settings['username'] ?? null);
         $this->password = self::nonEmptyString($settings['password'] ?? null);
 
+        // Absent, blank or non-string means "use the default" and is not a
+        // fault; a non-empty string outside the token class is, and gets the
+        // default plus a one-shot warning at the next enable.
         $language = $settings['language'] ?? null;
-        if (is_string($language) && $language !== '') {
-            $this->language = $language;
-        } else {
-            $this->language = self::DEFAULT_LANGUAGE;
-        }
+        $this->applyLanguageSetting(is_string($language) ? $language : '');
 
         $format = $settings['format'] ?? null;
         $this->format = self::normalizeFormat(is_string($format) ? $format : '');
@@ -716,6 +744,34 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         // Credentials may have changed — drop the session and any remembered
         // quota/rate windows, and allow a fresh deferred login on next use.
         $this->resetTransientState();
+    }
+
+    /**
+     * Adopt a raw `language` setting at a configuration boundary.
+     *
+     * Both boundaries that can carry the setting — the constructor and
+     * {@see configure()} — run through here, so the property can never hold
+     * bytes outside {@see LANGUAGE_SETTING_PATTERN} and a junk value can
+     * neither silently empty every raw search nor inflate the request line of
+     * a credentialed dial. A refused non-empty value flags the one-shot
+     * warning rendered from {@see onEnable()}; the rejected bytes themselves
+     * are never echoed.
+     *
+     * @param string $raw Raw setting value ('' means absent/blank).
+     *
+     * @return void
+     */
+    private function applyLanguageSetting(string $raw): void
+    {
+        if (preg_match(self::LANGUAGE_SETTING_PATTERN, $raw) === 1) {
+            $this->language = $raw;
+            $this->languageFaultPending = false;
+
+            return;
+        }
+
+        $this->language = self::DEFAULT_LANGUAGE;
+        $this->languageFaultPending = $raw !== '';
     }
 
     /**
@@ -854,6 +910,18 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             /** @var LoggerInterface */
             $logger = $container->get(LoggerInterface::class);
             $this->logger = $logger;
+        }
+
+        if ($this->languageFaultPending) {
+            // The host logger only exists from here — configure() ran on a
+            // NullLogger — so the refusal surfaces now, naming the setting key
+            // and never the rejected value (finding phlix-opensubtitles-020).
+            $this->languageFaultPending = false;
+            $this->logger->warning(
+                "OpenSubtitles: the configured 'language' setting is outside the provider-domain"
+                . ' token class (letters, digits, "_", "-" and ",", at most 64 bytes); using the'
+                . " default '" . self::DEFAULT_LANGUAGE . "' until it is corrected"
+            );
         }
 
         $this->enabled = true;
@@ -1611,6 +1679,11 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *                               these `*Raw` entries — the contract
      *                               searches filter by the host-passed
      *                               per-request language list and ignore it.
+     *                               The setting itself is bounded to the
+     *                               provider-domain token class at
+     *                               configuration (finding 020); a
+     *                               caller-supplied code is not — verbatim
+     *                               remains the law of this leg.
      * @param string $subtitleFormat Preferred format — shapes the result rows'
      *                               `format` metadata default only (when a file
      *                               name carries no extension); it is never sent
@@ -1692,6 +1765,11 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *                               these `*Raw` entries — the contract
      *                               searches filter by the host-passed
      *                               per-request language list and ignore it.
+     *                               The setting itself is bounded to the
+     *                               provider-domain token class at
+     *                               configuration (finding 020); a
+     *                               caller-supplied code is not — verbatim
+     *                               remains the law of this leg.
      * @param string $subtitleFormat Preferred format — shapes the result rows'
      *                               `format` metadata default only (when a file
      *                               name carries no extension); it is never sent
@@ -1754,6 +1832,11 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *                               these `*Raw` entries — the contract
      *                               searches filter by the host-passed
      *                               per-request language list and ignore it.
+     *                               The setting itself is bounded to the
+     *                               provider-domain token class at
+     *                               configuration (finding 020); a
+     *                               caller-supplied code is not — verbatim
+     *                               remains the law of this leg.
      * @param string $subtitleFormat Preferred format — shapes the result rows'
      *                               `format` metadata default only (when a file
      *                               name carries no extension); it is never sent
@@ -1854,6 +1937,11 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *                               these `*Raw` entries — the contract
      *                               searches filter by the host-passed
      *                               per-request language list and ignore it.
+     *                               The setting itself is bounded to the
+     *                               provider-domain token class at
+     *                               configuration (finding 020); a
+     *                               caller-supplied code is not — verbatim
+     *                               remains the law of this leg.
      * @param string $subtitleFormat Preferred format — shapes the result rows'
      *                               `format` metadata default only (when a file
      *                               name carries no extension); it is never sent

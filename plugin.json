@@ -40,7 +40,7 @@
             "default": "en",
             "tier": "advanced",
             "label": "Subtitle language",
-            "description": "Default subtitle language for the low-level raw searches when the caller omits one; it is sent verbatim, so provider-domain codes are expected (e.g. en, pb). The shared contract searches filter by the host-passed per-request language list — which normalizes estate BCP-47 codes into the provider domain (pt-BR → pb, en-US → en) — and ignore this setting. Optional; default en."
+            "description": "Default subtitle language for the low-level raw searches when the caller omits one; restricted to provider-domain codes (letters, digits, underscore, hyphen, and comma-separated filters — e.g. en, pb, en,fr — up to 64 bytes); any other value falls back to en and the refusal is logged at enable. A language passed per call to a raw search is still sent verbatim without this check. The shared contract searches filter by the host-passed per-request language list — which normalizes estate BCP-47 codes into the provider domain (pt-BR → pb, en-US → en) — and ignore this setting. Optional; default en."
         },
         "format": {
             "type": "string",
