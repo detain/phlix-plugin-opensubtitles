@@ -1111,6 +1111,185 @@ final class OpenSubtitlesProviderTest extends TestCase
     }
 
     /**
+     * S-oss-014: the 401 handler operates on the token the failed call
+     * actually SENT. If a concurrent call installs a fresher token (T2) while
+     * a T1 call is in flight, the 401 earned by stale T1 must not invalidate
+     * T2, must not dial /login, and must not reset the transient-login
+     * strikes/backoff — the retry simply rides T2.
+     */
+    public function test_stale_token_401_adopts_fresher_token_without_login_or_ladder_reset(): void
+    {
+        $provider = $this->providerWithCredentials();
+
+        $history = [];
+        $transport = function (string $method, string $url, array $headers, ?string $body) use (&$history, $provider): array {
+            $history[] = ['method' => $method, 'url' => $url, 'headers' => $headers, 'body' => $body];
+
+            if (str_ends_with($url, '/login')) {
+                $this->fail('a stale-token 401 must dial no login');
+            }
+
+            if (($headers['Authorization'] ?? null) === 'Bearer tok-T1') {
+                // A concurrent re-auth completes while this call is in flight.
+                $this->setPrivateProperty($provider, 'sessionToken', 'tok-T2');
+
+                return self::response(401, '{"message":"session revoked"}');
+            }
+
+            return self::response(200, '{"data":[]}');
+        };
+
+        $provider->onEnable($this->stubContainer());
+
+        // Arm the session directly: T1 live, the login ladder mid-backoff.
+        $this->setPrivateProperty($provider, 'sessionToken', 'tok-T1');
+        $this->setPrivateProperty($provider, 'loginAttempted', true);
+        $this->setPrivateProperty($provider, 'loginTransientStrikes', 2);
+        $this->setPrivateProperty($provider, 'loginBackoffRemaining', 7);
+
+        $property = new \ReflectionProperty(OpenSubtitlesProvider::class, 'transport');
+        $property->setAccessible(true);
+        $property->setValue($provider, $transport);
+
+        $results = $provider->searchByImdbIdRaw('tt1');
+
+        $this->assertSame([], $results, 'the retry must complete transparently on the fresher token');
+        $this->assertSame(
+            'tok-T2',
+            $this->privateProperty($provider, 'sessionToken'),
+            'a stale-token 401 must not invalidate the fresher token',
+        );
+        $this->assertSame(
+            2,
+            $this->privateProperty($provider, 'loginTransientStrikes'),
+            'a stale-token 401 must not reset the transient-login strikes',
+        );
+        $this->assertSame(
+            7,
+            $this->privateProperty($provider, 'loginBackoffRemaining'),
+            'a stale-token 401 must not reset the transient-login backoff',
+        );
+
+        $searchCalls = array_values(array_filter(
+            $history,
+            static fn (array $h): bool => !str_ends_with($h['url'], '/login'),
+        ));
+        $this->assertCount(2, $searchCalls, 'one rejected dial and its retry');
+        $this->assertSame(
+            'Bearer tok-T2',
+            $searchCalls[1]['headers']['Authorization'] ?? null,
+            'the retry carries the fresher token',
+        );
+    }
+
+    /**
+     * S-oss-014's other arm: when the session has already been dropped by the
+     * time the 401 lands (current token null), there is nothing fresher to
+     * adopt — the handler falls back to invalidate-and-re-dial exactly as the
+     * same-token case does.
+     */
+    public function test_401_after_session_already_dropped_redials_login_and_retries(): void
+    {
+        $provider = $this->providerWithCredentials();
+
+        $history = [];
+        $transport = function (string $method, string $url, array $headers, ?string $body) use (&$history, $provider): array {
+            $history[] = ['method' => $method, 'url' => $url, 'headers' => $headers, 'body' => $body];
+
+            if (str_ends_with($url, '/login')) {
+                return self::response(200, '{"token":"tok-T3"}');
+            }
+
+            if (($headers['Authorization'] ?? null) === 'Bearer tok-T1') {
+                // The session was dropped while the T1 call was in flight.
+                $this->setPrivateProperty($provider, 'sessionToken', null);
+
+                return self::response(401, '{"message":"session revoked"}');
+            }
+
+            return self::response(200, '{"data":[]}');
+        };
+
+        $provider->onEnable($this->stubContainer());
+        $this->setPrivateProperty($provider, 'sessionToken', 'tok-T1');
+        $this->setPrivateProperty($provider, 'loginAttempted', true);
+
+        $property = new \ReflectionProperty(OpenSubtitlesProvider::class, 'transport');
+        $property->setAccessible(true);
+        $property->setValue($provider, $transport);
+
+        $results = $provider->searchByImdbIdRaw('tt1');
+
+        $this->assertSame([], $results);
+        $loginCalls = array_filter($history, static fn (array $h): bool => str_ends_with($h['url'], '/login'));
+        $this->assertCount(1, $loginCalls, 'a null current token must take the re-auth login dial');
+        $this->assertSame('tok-T3', $this->privateProperty($provider, 'sessionToken'));
+    }
+
+    /**
+     * S-oss-014 pinned on the download dial sites too: the step-1 re-issue
+     * after a stale-token 401 rides the fresher token with no login dial and
+     * leaves the login ladder untouched.
+     */
+    public function test_download_stale_token_401_adopts_fresher_token_without_login(): void
+    {
+        $provider = $this->providerWithCredentials();
+
+        $history = [];
+        $transport = function (string $method, string $url, array $headers, ?string $body) use (&$history, $provider): array {
+            $history[] = ['method' => $method, 'url' => $url, 'headers' => $headers, 'body' => $body];
+
+            if (str_ends_with($url, '/login')) {
+                $this->fail('a stale-token 401 must dial no login on the download leg');
+            }
+
+            if (str_ends_with($url, '/download')) {
+                if (($headers['Authorization'] ?? null) === 'Bearer tok-T1') {
+                    $this->setPrivateProperty($provider, 'sessionToken', 'tok-T2');
+
+                    return self::response(401, '{"message":"session revoked"}');
+                }
+
+                return self::response(200, (string) json_encode([
+                    'link' => 'https://dl.opensubtitles.org/f.srt',
+                    'remaining' => 5,
+                    'file_name' => 'movie.srt',
+                ]));
+            }
+
+            return self::response(200, "1\n00:00:01,000 --> 00:00:02,000\nhi\n");
+        };
+
+        $provider->onEnable($this->stubContainer());
+        $this->setPrivateProperty($provider, 'sessionToken', 'tok-T1');
+        $this->setPrivateProperty($provider, 'loginAttempted', true);
+        $this->setPrivateProperty($provider, 'loginTransientStrikes', 2);
+        $this->setPrivateProperty($provider, 'loginBackoffRemaining', 7);
+
+        $property = new \ReflectionProperty(OpenSubtitlesProvider::class, 'transport');
+        $property->setAccessible(true);
+        $property->setValue($provider, $transport);
+
+        $download = $provider->downloadRaw(42);
+
+        $this->assertSame('movie.srt', $download->fileName);
+        $this->assertSame('tok-T2', $this->privateProperty($provider, 'sessionToken'));
+        $this->assertSame(2, $this->privateProperty($provider, 'loginTransientStrikes'));
+        $this->assertSame(7, $this->privateProperty($provider, 'loginBackoffRemaining'));
+
+        $downloadCalls = array_values(array_filter(
+            $history,
+            static fn (array $h): bool => str_ends_with($h['url'], '/download'),
+        ));
+        $this->assertCount(2, $downloadCalls, 'exactly one re-issue after adoption');
+        $this->assertSame(
+            'Bearer tok-T2',
+            $downloadCalls[1]['headers']['Authorization'] ?? null,
+            'the re-issue carries the fresher token',
+        );
+    }
+
+    /**
      * A transient login failure (5xx / transport throw) must NOT stay set
      * for the whole enable cycle — the next call gets one retry.
      */

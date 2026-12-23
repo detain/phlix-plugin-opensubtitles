@@ -1248,12 +1248,39 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * business call). Only meaningful when a token WAS sent — anonymous 401s
      * (missing key etc.) have nothing to refresh.
      *
-     * @return bool Whether a fresh session token is now available.
+     * Operates on the token the failed call actually dialed with
+     * ({@see $sentToken}, captured at dial time by every caller), not on
+     * whatever {@see $sessionToken} happens to hold when the 401 lands
+     * (finding phlix-opensubtitles-014). A concurrent re-auth may have
+     * replaced the token while this call was in flight; invalidating on the
+     * strength of a 401 earned by the OLD token would drop the NEW one and
+     * reset the transient-login strikes/backoff the ladder relies on. So:
+     * invalidate and re-dial only while the current token still equals the
+     * sent one (or is already null); a fresher token is adopted as-is.
+     *
+     * @param ?string $sentToken The token that rode the rejected call, or
+     *                           null when the call went out anonymously.
+     *
+     * @return bool Whether a session token is now available for the retry.
      */
-    private function attemptReauthAfter401(): bool
+    private function attemptReauthAfter401(?string $sentToken): bool
     {
-        if ($this->sessionToken === null) {
+        if ($sentToken === null) {
             return false;
+        }
+
+        $currentToken = $this->sessionToken;
+
+        if ($currentToken !== null && $currentToken !== $sentToken) {
+            // A fresher token was installed while this call was in flight —
+            // the 401 was earned by a token nobody sends anymore. Adopt the
+            // current one: no invalidation, no login dial, no ladder reset.
+            $this->logger->info(
+                'OpenSubtitles 401 carried a stale session token;'
+                . ' adopting the fresher token without re-auth'
+            );
+
+            return true;
         }
 
         $this->logger->info('OpenSubtitles rejected the session token (HTTP 401); attempting one re-authentication');
@@ -2183,8 +2210,13 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
 
         $url = self::API_BASE . 'subtitles?' . http_build_query($queryParams);
 
+        // Capture the token THIS dial sends (finding phlix-opensubtitles-014):
+        // the 401 handler below judges the token that actually rode the
+        // request, never whatever happens to be current when the 401 lands.
+        $sentToken = $this->sessionToken;
+
         try {
-            $response = $this->httpRequest('GET', $url, $this->authHeaders());
+            $response = $this->httpRequest('GET', $url, $this->authHeaders($sentToken));
         } catch (OpenSubtitlesException $e) {
             $this->logger->error("OpenSubtitles search by {$context} failed: " . $e->getMessage());
 
@@ -2195,7 +2227,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             // A 401 on a request that carried a session token means the token
             // died server-side: refresh once and retry the search. The retry
             // leg runs with the budget spent, so this can never loop.
-            if ($allowAuthRetry && $response['status'] === 401 && $this->attemptReauthAfter401()) {
+            if ($allowAuthRetry && $response['status'] === 401 && $this->attemptReauthAfter401($sentToken)) {
                 return $this->searchSubtitles($queryParams, $subtitleFormat, $context, false);
             }
 
@@ -2327,11 +2359,15 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
 
         $contentType = ['Content-Type' => 'application/json'];
 
+        // The token this dial sends (finding phlix-opensubtitles-014) — the
+        // 401 handler judges these bytes, not whatever is current at 401 time.
+        $sentToken = $this->sessionToken;
+
         try {
             $linkResponse = $this->httpRequest(
                 'POST',
                 self::API_BASE . 'download',
-                array_merge($contentType, $this->authHeaders()),
+                array_merge($contentType, $this->authHeaders($sentToken)),
                 $payload,
                 metered: true,
             );
@@ -2342,7 +2378,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             // step-1 once is a bounded, non-speculative retry — the budget is
             // this single re-issue; a second 401 falls through to the failure
             // mapper below.
-            if ($linkResponse['status'] === 401 && $this->attemptReauthAfter401()) {
+            if ($linkResponse['status'] === 401 && $this->attemptReauthAfter401($sentToken)) {
                 // Decision (finding 044): this retry leg deliberately does NOT
                 // re-run guardDownloadNotDeferred(). The guard ran moments
                 // before the first POST. A 429 during the re-auth login never
@@ -2354,10 +2390,14 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
                 // never dials into a freshly declared window; a 401 itself
                 // carries no quota or rate window to arm. The pinned one-shot
                 // budget above bounds the extra request to exactly this shape.
+                // Re-capture at dial time (finding phlix-opensubtitles-014):
+                // this leg sends whatever the re-auth adopted or installed.
+                $retryToken = $this->sessionToken;
+
                 $linkResponse = $this->httpRequest(
                     'POST',
                     self::API_BASE . 'download',
-                    array_merge($contentType, $this->authHeaders()),
+                    array_merge($contentType, $this->authHeaders($retryToken)),
                     $payload,
                     metered: true,
                 );
@@ -3581,14 +3621,22 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     }
 
     /**
-     * Bearer-authorization header when a session token is present.
+     * Bearer-authorization header for one session token.
+     *
+     * The argument is the token read off {@see $sessionToken} at the moment
+     * the call is composed, so the header and the value the 401 handler later
+     * judges are the same bytes — never a token installed after the dial
+     * (finding phlix-opensubtitles-014). The header is omitted while the
+     * token is null.
+     *
+     * @param ?string $token The token to send, or null for an anonymous call.
      *
      * @return array<string, string>
      */
-    private function authHeaders(): array
+    private function authHeaders(?string $token): array
     {
-        return $this->sessionToken !== null
-            ? ['Authorization' => 'Bearer ' . $this->sessionToken]
+        return $token !== null
+            ? ['Authorization' => 'Bearer ' . $token]
             : [];
     }
 
