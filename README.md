@@ -263,7 +263,7 @@ tracked lock), so install from it rather than re-resolving:
 Local gates (the same commands `.github/workflows/test.yml` runs):
 
     vendor/bin/phpunit                           # hermetic unit suite (fake transport, no network)
-    vendor/bin/phpstan analyse src --level=9     # or: composer phpstan
+    vendor/bin/phpstan analyse                   # or: composer phpstan — phpstan.neon pins level 9 over src AND tests
     vendor/bin/phpcs src --standard=PSR12        # or: composer phpcs
 
 There is deliberately no `composer test` script; run `vendor/bin/phpunit`
