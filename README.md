@@ -98,6 +98,10 @@ non-hooked PHP runtime is unsupported by design.
 
 Configure these in the Phlix admin **Plugins → Configure** dialog.
 
+Settings are read when the plugin is enabled; the running worker keeps the
+values it started with, so changes require disabling and re-enabling the
+plugin (or restart) to reach the running worker.
+
 | Setting      | Required | Secret | Default | Description                                      |
 |--------------|----------|--------|---------|--------------------------------------------------|
 | `api_key`    | **Yes**  | yes    | —       | API key for your OpenSubtitles.com consumer (API application). |
