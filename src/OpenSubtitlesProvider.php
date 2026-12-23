@@ -310,6 +310,22 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     private const LOGIN_BACKOFF_MAX_SKIPS = 8;
 
     /**
+     * Longest wall-clock floor ONE strike of the transient login ladder may
+     * arm (finding 040).
+     *
+     * The ladder above is call-count based, so a library-scan burst burns
+     * its skip counter in seconds and re-dials a stalled auth backend once
+     * per burst. From the second strike on, each failure additionally arms
+     * a monotonic deadline min(2^strikes, this cap) seconds out
+     * ({@see $loginBackoffDeadlineNs}), checked in
+     * {@see ensureConnected()}, so the next dial is gated by the clock even
+     * when no counter is left. 120 s is reached at strike 7: long enough to
+     * hold a degraded backend off the wire, short enough that a recovery
+     * is noticed within one scan loop.
+     */
+    private const LOGIN_BACKOFF_MAX_SEC = 120;
+
+    /**
      * Absolute length cap for an upstream-advertised session token
      * ({@see sessionTokenIsWellFormed()}). Real Bearer/JWT tokens fit far
      * below this; the charset rule is the actual containment, the cap a
@@ -604,6 +620,19 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     private int $loginBackoffRemaining = 0;
 
     /**
+     * Monotonic instant (nanoseconds, {@see monotonicNs()}) before which the
+     * transient login cooldown holds regardless of how many connect
+     * attempts have already consumed {@see $loginBackoffRemaining}
+     * (finding 040). Armed by {@see noteTransientLoginFailure()} from the
+     * second strike at min(2^strikes, {@see LOGIN_BACKOFF_MAX_SEC}) seconds
+     * — strike 1 arms nothing, because the very next dial is the
+     * suite-pinned retry (finding 030). Cleared on login success, forced
+     * re-auth and enable-cycle resets, and by the first connect that finds
+     * it elapsed.
+     */
+    private ?int $loginBackoffDeadlineNs = null;
+
+    /**
      * Unix timestamp until which step-1 download POSTs are REFUSED LOCALLY
      * (no network) because the API reported `remaining: 0` with a concrete
      * future `reset_time_utc` — the orchestrator's multi-file loop must not
@@ -835,6 +864,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         $this->loginInFlight = false;
         $this->loginTransientStrikes = 0;
         $this->loginBackoffRemaining = 0;
+        $this->loginBackoffDeadlineNs = null;
         $this->quotaBlockedUntil = null;
         $this->quotaDeadlineNs = null;
         $this->rateLimitedUntil = null;
@@ -1009,7 +1039,9 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *
      * A run of transient login failures arms a short cooldown ladder
      * ({@see $loginBackoffRemaining}) so a degraded auth backend is not
-     * re-posted once per business call (finding 030); configuration-level
+     * re-posted once per business call (finding 030), and from the second
+     * strike a monotonic wall-clock floor ({@see $loginBackoffDeadlineNs})
+     * so a burst cannot out-run the ladder (finding 040); configuration-level
      * refusals (half-set credentials, no credentials) never enter it.
      *
      * @return void
@@ -1039,6 +1071,17 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             $this->loginBackoffRemaining--;
 
             return;
+        }
+
+        if ($this->loginBackoffDeadlineNs !== null) {
+            // The ladder's wall-clock floor (finding 040): a burst that exhausted
+            // the skip counter above still cannot re-dial before the monotonic
+            // deadline — the clock, not call consumption, opens the gate.
+            if (self::monotonicNs() < $this->loginBackoffDeadlineNs) {
+                return;
+            }
+
+            $this->loginBackoffDeadlineNs = null;
         }
 
         $this->loginAttempted = true;
@@ -1146,6 +1189,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         // A forced refresh must not queue behind a transient-login cooldown.
         $this->loginTransientStrikes = 0;
         $this->loginBackoffRemaining = 0;
+        $this->loginBackoffDeadlineNs = null;
     }
 
     /**
@@ -1283,6 +1327,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             $this->tokenDeadlineNs = self::tokenDeadlineFrom($data['expires_in'] ?? null);
             $this->loginTransientStrikes = 0;
             $this->loginBackoffRemaining = 0;
+            $this->loginBackoffDeadlineNs = null;
             $this->logger->info('OpenSubtitles login successful');
 
             return;
@@ -1325,7 +1370,11 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * Record one transient login failure and arm the cooldown (finding 030).
      * Strike 1 skips nothing (the next call must retry — suite-pinned), the
      * Nth strike skips the next N-1 connect attempts, capped at
-     * {@see LOGIN_BACKOFF_MAX_SKIPS}. Confirmed rejections (4xx) and local
+     * {@see LOGIN_BACKOFF_MAX_SKIPS}. From strike 2 the ladder additionally
+     * arms a monotonic wall-clock floor of min(2^strikes,
+     * {@see LOGIN_BACKOFF_MAX_SEC}) seconds (finding 040), so a burst that
+     * burns the skip counter in seconds cannot re-dial a stalled backend
+     * faster than the clock allows. Confirmed rejections (4xx) and local
      * configuration refusals never strike: they leave the login flag set or
      * stay silent by their own laws.
      */
@@ -1336,6 +1385,14 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         }
 
         $this->loginBackoffRemaining = $this->loginTransientStrikes - 1;
+
+        if ($this->loginTransientStrikes >= 2) {
+            // Strikes are capped at LOGIN_BACKOFF_MAX_SKIPS + 1, so the shift
+            // below can never overflow; the min() is the ladder's horizon.
+            $floorSeconds = min(1 << $this->loginTransientStrikes, self::LOGIN_BACKOFF_MAX_SEC);
+            $this->loginBackoffDeadlineNs = self::monotonicNs()
+                + $floorSeconds * self::NANOSECONDS_PER_SECOND;
+        }
     }
 
     // ---------------------------------------------------------------------

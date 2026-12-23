@@ -1098,6 +1098,110 @@ final class OpenSubtitlesProviderTest extends TestCase
     }
 
     /**
+     * S-oss-027 (finding 040): the cooldown ladder is call-count based, so a
+     * library-scan burst burns it in seconds and re-dials a degraded auth
+     * backend once per burst. Strikes additionally arm a monotonic
+     * wall-clock floor of min(2^strikes, LOGIN_BACKOFF_MAX_SEC) seconds,
+     * checked in ensureConnected: after a burst of nine rapid refusals,
+     * rapid connects that exhaust the skip counter are STILL gated by the
+     * clock, and the gate opens by itself once the deadline passes. Strike
+     * 1 arms nothing — the very next dial stays suite-pinned (finding 030).
+     */
+    public function test_transient_login_backoff_gains_a_wall_clock_floor(): void
+    {
+        $provider = $this->providerWithCredentials();
+
+        $loginCount = 0;
+        $transport = function (string $method, string $url, array $headers, ?string $body) use (&$loginCount): array {
+            if (str_ends_with($url, '/login')) {
+                $loginCount++;
+
+                return ['status' => 503, 'body' => '{"message":"auth backend down"}'];
+            }
+
+            return ['status' => 200, 'body' => '{"data":[]}'];
+        };
+        $property = new \ReflectionProperty(OpenSubtitlesProvider::class, 'transport');
+        $property->setAccessible(true);
+        $property->setValue($provider, $transport);
+
+        $provider->onEnable($this->stubContainer());
+
+        $ensure = new \ReflectionMethod(OpenSubtitlesProvider::class, 'ensureConnected');
+        $ensure->setAccessible(true);
+        $note = new \ReflectionMethod(OpenSubtitlesProvider::class, 'noteTransientLoginFailure');
+        $note->setAccessible(true);
+        $clock = new \ReflectionMethod(OpenSubtitlesProvider::class, 'monotonicNs');
+        $clock->setAccessible(true);
+
+        $maxSec = (new \ReflectionClassConstant(OpenSubtitlesProvider::class, 'LOGIN_BACKOFF_MAX_SEC'))->getValue();
+        $this->assertIsInt($maxSec);
+
+        // Strike 1 arms no floor: the very next call still gets its dial.
+        $note->invoke($provider);
+        $this->assertNull(
+            $this->privateProperty($provider, 'loginBackoffDeadlineNs'),
+            'the first strike must arm no wall-clock floor — the next call retries (finding 030 pin)',
+        );
+        $ensure->invoke($provider);
+        $this->assertSame(1, $loginCount, 'strike 1 never skips the next dial');
+
+        // The refused retry above (the 503 the dial took) is strike 2: it
+        // armed 2^2 = 4 s of floor.
+        $deadlineNs = $this->privateProperty($provider, 'loginBackoffDeadlineNs');
+        $this->assertIsInt($deadlineNs, 'the second strike arms the wall-clock floor');
+        $nowNs = $clock->invoke(null);
+        $this->assertIsInt($nowNs);
+        $windowSec = ($deadlineNs - $nowNs) / 1_000_000_000;
+        $this->assertGreaterThan(3.9, $windowSec, 'strike 2 buys ~4 s of floor');
+        $this->assertLessThanOrEqual(4.0, $windowSec);
+
+        // Rapid connects: the counter skips the first, then the floor gates
+        // the next even though no counter is left.
+        $ensure->invoke($provider);
+        $ensure->invoke($provider);
+        $this->assertSame(1, $loginCount, 'the floor gates connects once the counter is exhausted');
+
+        // The floor opens automatically once its deadline passes.
+        $nowNs = $clock->invoke(null);
+        $this->assertIsInt($nowNs);
+        $this->setPrivateProperty($provider, 'loginBackoffDeadlineNs', $nowNs - 1);
+        $ensure->invoke($provider);
+        $this->assertSame(2, $loginCount, 'a passed deadline lets the next call dial again');
+
+        // Burst to the cap: eight further refusals re-arm the ladder at
+        // strike 9 (the cap) — 8 skips and min(2^9, cap) seconds of floor.
+        for ($i = 0; $i < 8; $i++) {
+            $note->invoke($provider);
+        }
+        $this->assertSame(9, $this->privateProperty($provider, 'loginTransientStrikes'));
+        $this->assertSame(8, $this->privateProperty($provider, 'loginBackoffRemaining'));
+        $deadlineNs = $this->privateProperty($provider, 'loginBackoffDeadlineNs');
+        $this->assertIsInt($deadlineNs);
+        $nowNs = $clock->invoke(null);
+        $this->assertIsInt($nowNs);
+        $windowSec = ($deadlineNs - $nowNs) / 1_000_000_000;
+        $this->assertLessThanOrEqual((float) $maxSec, $windowSec, 'the armed floor never exceeds the cap');
+        $this->assertGreaterThan((float) $maxSec - 1, $windowSec, 'a capped strike buys the full cap');
+
+        // The burst test itself: nine rapid connects in seconds. The first
+        // eight consume the skip counter; the ninth must STILL be gated —
+        // by the clock, not by skip-count consumption (old code dials here).
+        for ($i = 0; $i < 9; $i++) {
+            $ensure->invoke($provider);
+        }
+        $this->assertSame(0, $this->privateProperty($provider, 'loginBackoffRemaining'), 'the counter was fully consumed');
+        $this->assertSame(2, $loginCount, 'the next dial is gated by the clock, not by the skip counter');
+
+        // And it still opens on its own clock, not by starvation of dials.
+        $nowNs = $clock->invoke(null);
+        $this->assertIsInt($nowNs);
+        $this->setPrivateProperty($provider, 'loginBackoffDeadlineNs', $nowNs - 1);
+        $ensure->invoke($provider);
+        $this->assertSame(3, $loginCount, 'the gate opens automatically when the floor elapses');
+    }
+
+    /**
      * Conversely, a CONFIRMED credential rejection (login HTTP 401) stays
      * set: dead credentials must not storm the login endpoint once per
      * business call. Two searches, one login POST.
