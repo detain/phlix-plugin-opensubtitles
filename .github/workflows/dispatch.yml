@@ -6,6 +6,12 @@ on:
   release:
     types: [published]
 
+# Least privilege: the dispatch job authenticates with its own PHLIX_BOT_TOKEN
+# secret, not GITHUB_TOKEN, so the default token stays scoped to read-only
+# metadata. Mirrors the musicbrainz sibling's shape.
+permissions:
+  contents: read
+
 jobs:
   dispatch:
     runs-on: ubuntu-26.04

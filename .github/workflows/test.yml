@@ -5,6 +5,13 @@ on:
     branches: [master, main]
   pull_request:
 
+# Least privilege: both jobs only read the repository. The phpunit job checks
+# out code, runs the suite and hands coverage to Codacy with Codacy's own
+# token; the audit job runs a local script. Nothing publishes a package,
+# deploys, or writes comments, so no job is granted a write scope.
+permissions:
+  contents: read
+
 jobs:
   phpunit:
     runs-on: ubuntu-26.04
