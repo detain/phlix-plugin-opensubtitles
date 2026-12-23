@@ -1350,6 +1350,10 @@ final class OpenSubtitlesProviderTest extends TestCase
             $this->fail('Expected the latched window to block the retry leg.');
         } catch (OpenSubtitlesException $e) {
             $this->assertStringContainsString('Download deferred', $e->getMessage());
+            // r1 [info]: the guard's own label is a complete verdict, so it
+            // must arrive as written — the dial-error wrap's prefix must not
+            // be stacked on top of it.
+            $this->assertStringStartsWith('Download deferred', $e->getMessage());
         }
 
         $downloadCalls = array_values(array_filter(
@@ -1362,6 +1366,86 @@ final class OpenSubtitlesProviderTest extends TestCase
             $this->privateProperty($provider, 'sessionToken'),
             'the adoption stands; only the dial is refused',
         );
+    }
+
+    /**
+     * S-oss-024 r1 [major]: the retry-leg guard re-invocation must not sit
+     * inside the dial-error wrap. Its catch matches the PARENT
+     * OpenSubtitlesException, so a guard verdict placed there was re-thrown as
+     * a plain OpenSubtitlesException — erasing the quota branch's
+     * OpenSubtitlesQuotaExceededException type, and with it download()'s
+     * translation to the shared QuotaExceeded and the resetTimeUtc /
+     * downloadsRemaining payload. Reachability is the same race the step pins
+     * for the rate window: a concurrent call on this provider latches the
+     * quota window during the re-auth yield (rememberQuotaWindow() is that
+     * feed site), the adoption branch returns true with no login dial, and the
+     * guard is the only thing standing between this call and the metered
+     * re-issue.
+     */
+    public function test_download_step_one_retry_guard_keeps_the_quota_exception_type(): void
+    {
+        $provider = $this->providerWithCredentials();
+
+        $future = gmdate('Y-m-d\TH:i:s\Z', time() + 3600);
+        $history = [];
+        $transport = function (string $method, string $url, array $headers, ?string $body) use (&$history, $provider, $future): array {
+            $history[] = ['method' => $method, 'url' => $url, 'headers' => $headers, 'body' => $body];
+
+            if (str_ends_with($url, '/login')) {
+                $this->fail('the adoption branch must dial no login');
+            }
+
+            if (str_ends_with($url, '/download')) {
+                if (($headers['Authorization'] ?? null) === 'Bearer tok-T1') {
+                    // The concurrent call in flight on this provider, answered
+                    // during this yield: it re-authed (fresher token T2) AND
+                    // drew an exhausted-quota declaration, fed to the latch
+                    // through the real rememberQuotaWindow() path.
+                    $this->setPrivateProperty($provider, 'sessionToken', 'tok-T2');
+
+                    $latch = new \ReflectionMethod(OpenSubtitlesProvider::class, 'rememberQuotaWindow');
+                    $latch->setAccessible(true);
+                    $latch->invoke($provider, [
+                        'remaining' => 0,
+                        'reset_time' => 'in an hour',
+                        'reset_time_utc' => $future,
+                        'message' => 'You have downloaded your allowed 20 subtitles for 24h.',
+                    ]);
+
+                    return self::response(401, '{"message":"session revoked"}');
+                }
+
+                $this->fail('the retry leg must never reach the wire inside the latched quota window');
+            }
+
+            return self::response(200, 'unreachable');
+        };
+
+        $provider->onEnable($this->stubContainer());
+        $this->setPrivateProperty($provider, 'sessionToken', 'tok-T1');
+        $this->setPrivateProperty($provider, 'loginAttempted', true);
+
+        $property = new \ReflectionProperty(OpenSubtitlesProvider::class, 'transport');
+        $property->setAccessible(true);
+        $property->setValue($provider, $transport);
+
+        try {
+            $provider->downloadRaw(42);
+            $this->fail('Expected the latched quota window to block the retry leg.');
+        } catch (OpenSubtitlesQuotaExceededException $e) {
+            $this->assertStringContainsString('allowed 20 subtitles', $e->getMessage());
+            $this->assertStringContainsString('not retried locally', $e->getMessage());
+            $this->assertSame($future, $e->resetTimeUtc, 'the remembered reset must ride the verdict out');
+            $this->assertSame(0, $e->downloadsRemaining, 'and so must the remaining-quota payload');
+        } catch (OpenSubtitlesException $e) {
+            $this->fail('the retry-leg guard verdict arrived type-erased: ' . $e->getMessage());
+        }
+
+        $downloadCalls = array_values(array_filter(
+            $history,
+            static fn (array $h): bool => str_ends_with($h['url'], '/download'),
+        ));
+        $this->assertCount(1, $downloadCalls, 'the blocked retry leg never dials');
     }
 
     /**

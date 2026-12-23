@@ -2376,6 +2376,8 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         // 401 handler judges these bytes, not whatever is current at 401 time.
         $sentToken = $this->sessionToken;
 
+        $reauthRetry = false;
+
         try {
             $linkResponse = $this->httpRequest(
                 'POST',
@@ -2391,25 +2393,43 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             // step-1 once is a bounded, non-speculative retry — the budget is
             // this single re-issue; a second 401 falls through to the failure
             // mapper below.
-            if ($linkResponse['status'] === 401 && $this->attemptReauthAfter401($sentToken)) {
-                // S-oss-024 (finding opensubtitles-034): re-run the deferred
-                // guard before the metered re-issue. The superseded decision
-                // 044 argued the guard-free leg was safe because a 429 during
-                // the re-auth login fails re-auth outright (login() is
-                // non-throwing, the latch arms, sessionToken stays null and
-                // the re-issue is skipped) — but that reasoning never covered
-                // the stale-token adoption branch, which returns true with no
-                // login dial at all. A window latched during this call's
-                // yields (a concurrent re-auth that both installed a fresher
-                // token and drew a 429) therefore reached the wire. Search-side
-                // symmetry: the search retry recurses into searchSubtitles(),
-                // which re-runs guardSearchNotDeferred() at the top.
-                $this->guardDownloadNotDeferred();
+            $reauthRetry = $linkResponse['status'] === 401 && $this->attemptReauthAfter401($sentToken);
+        } catch (OpenSubtitlesException $e) {
+            throw $this->downloadDialFailure($e);
+        }
 
-                // Re-capture at dial time (finding phlix-opensubtitles-014):
-                // this leg sends whatever the re-auth adopted or installed.
-                $retryToken = $this->sessionToken;
+        if ($reauthRetry) {
+            // S-oss-024 (finding opensubtitles-034): re-run the deferred
+            // guard before the metered re-issue. The superseded decision
+            // 044 argued the guard-free leg was safe because a 429 during
+            // the re-auth login fails re-auth outright (login() is
+            // non-throwing, the latch arms, sessionToken stays null and
+            // the re-issue is skipped) — but that reasoning never covered
+            // the stale-token adoption branch, which returns true with no
+            // login dial at all. A window latched during this call's
+            // yields (a concurrent re-auth that both installed a fresher
+            // token and drew a 429) therefore reached the wire. Search-side
+            // symmetry: the search retry recurses into searchSubtitles(),
+            // which re-runs guardSearchNotDeferred() at the top.
+            //
+            // The guard runs OUTSIDE the dial-error wrap above (r1 major):
+            // that catch matches the PARENT OpenSubtitlesException, so a
+            // guard verdict placed inside it was re-thrown as a plain
+            // exception — erasing the quota branch's
+            // OpenSubtitlesQuotaExceededException type, and with it
+            // download()'s translation to the shared QuotaExceeded and the
+            // resetTimeUtc / downloadsRemaining payload (the guard's own
+            // docblock promises the opposite), and stacking the wrap's
+            // prefix on the rate branch's own complete label (r1 info).
+            // Here the refusal propagates with its own type and message,
+            // exactly like the two entry guards and the search-side guard.
+            $this->guardDownloadNotDeferred();
 
+            // Re-capture at dial time (finding phlix-opensubtitles-014):
+            // this leg sends whatever the re-auth adopted or installed.
+            $retryToken = $this->sessionToken;
+
+            try {
                 $linkResponse = $this->httpRequest(
                     'POST',
                     self::API_BASE . 'download',
@@ -2417,11 +2437,9 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
                     $payload,
                     metered: true,
                 );
+            } catch (OpenSubtitlesException $e) {
+                throw $this->downloadDialFailure($e);
             }
-        } catch (OpenSubtitlesException $e) {
-            $this->logger->error('OpenSubtitles download failed: ' . $e->getMessage());
-
-            throw new OpenSubtitlesException('OpenSubtitles download failed: ' . $e->getMessage(), 0, $e);
         }
 
         $decoded = json_decode($linkResponse['body'], true);
@@ -2556,6 +2574,26 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             resetTime: self::apiFieldExcerpt($data['reset_time'] ?? null),
             resetTimeUtc: self::apiFieldExcerpt($data['reset_time_utc'] ?? null),
         );
+    }
+
+    /**
+     * Wrap a step-1 dial failure (the POST threw rather than answering) into
+     * the download-failure exception the raw API's contract promises, logging
+     * the cause first.
+     *
+     * Returns rather than throws so the caller decides: the dial-error arms
+     * wrap it, while a local guard verdict must propagate untouched with its
+     * own type (r1 major) and therefore never rides this path.
+     *
+     * @param OpenSubtitlesException $e The dial failure to wrap.
+     *
+     * @return OpenSubtitlesException Ready to be thrown by the caller.
+     */
+    private function downloadDialFailure(OpenSubtitlesException $e): OpenSubtitlesException
+    {
+        $this->logger->error('OpenSubtitles download failed: ' . $e->getMessage());
+
+        return new OpenSubtitlesException('OpenSubtitles download failed: ' . $e->getMessage(), 0, $e);
     }
 
     /**
@@ -3164,13 +3202,17 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * ({@see clampLatchHorizon()}), so one hostile 429 cannot park the
      * provider until restart.
      *
-     * Origin-scoping (S-oss-024): every feed site is an API-origin dial
+     * Origin-scoping (S-oss-024): the direct feed sites are API-origin dials
      * (`login`, search, step-1 `download`) except the step-2 content leg,
-     * which dials the response-supplied link host. A link-host 429 feeds the
-     * same latch deliberately — the rate gateway fronts both hosts and the
-     * window it declares is account-wide — and the latch itself carries no
-     * origin: it only holds back future dials, so remembering a foreign-host
-     * window can never leak a credential to the host that declared it.
+     * which dials the response-supplied link host; the sixth feeder,
+     * {@see feedLatchesAfterAbandonment()}, is origin-agnostic — it re-feeds
+     * whatever late-landing response it holds, so it can carry a link-host 429
+     * from that step-2 leg just as it can an API-origin one. A link-host 429
+     * feeds the same latch deliberately — the rate gateway fronts both hosts
+     * and the window it declares is account-wide — and the latch itself
+     * carries no origin: it only holds back future dials, so remembering a
+     * foreign-host window can never leak a credential to the host that
+     * declared it.
      *
      * @param array{status:int, body:string, headers?:array<string,string|list<string>>} $response
      *
