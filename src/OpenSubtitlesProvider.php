@@ -540,6 +540,39 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     private const FILENAME_MAX_BYTES = 200;
 
     /**
+     * Byte budget for a search-side label ({@see self::LABEL_MAX_BYTES}).
+     *
+     * The provider reports candidate names and languages with no length
+     * bound, and BOTH search surfaces hand them onward — the raw rows to a
+     * host that persists them, the DTO labels to the UI. 512 bytes is the
+     * label budget: generous for any real release name, bounded against a
+     * kilobyte hostile row (finding opensubtitles-012).
+     */
+    private const LABEL_MAX_BYTES = 512;
+
+    /**
+     * Byte bound for a language label.
+     *
+     * 35 bytes is the longest well-formed BCP-47 tag; anything longer is
+     * payload wearing a language's key, and a truncated code would name a
+     * language that exists nowhere (finding opensubtitles-012). Refused,
+     * never shortened.
+     */
+    private const LANGUAGE_MAX_BYTES = 35;
+
+    /**
+     * The outer shape bound of a format label: a short lowercase
+     * alphanumeric tag.
+     *
+     * The search side mirrors the download whitelist
+     * ({@see ALLOWED_FORMATS}) — {@see self::formatDomain()} checks this
+     * shape first, then membership. The shape alone would still admit
+     * `exe` (three lowercase bytes); it is the documented outer bound,
+     * the whitelist is the gate (finding opensubtitles-012).
+     */
+    private const FORMAT_DOMAIN_PATTERN = '#^[a-z0-9]{1,10}$#';
+
+    /**
      * The invisible-text scrub class, in CODE POINTS.
      *
      * The C0 controls, DEL and the C1 controls are the bytes a label must
@@ -4445,11 +4478,21 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
                 // absent-name shape the non-string branch already produces — so
                 // no filename reaches a label, a path suggestion or the format
                 // derivation carrying bytes that cannot be rendered.
+                //
+                // Label budget (finding 012): a name that survives the encoding
+                // gate is still capped — the vendor reports it unbounded and
+                // these per-file rows travel to the host verbatim. The cut
+                // keeps the extension, so the format derivation below reads the
+                // same suffix a real name carries. The row itself is narrowed
+                // to the three documented keys: no upstream extra key rides on.
+                $validName = is_string($rawFile['file_name'] ?? null)
+                    ? self::strictUtf8Field($rawFile['file_name'])
+                    : null;
                 $files[] = [
                     'file_id' => $rawFile['file_id'],
-                    'file_name' => is_string($rawFile['file_name'] ?? null)
-                        ? self::strictUtf8Field($rawFile['file_name'])
-                        : null,
+                    'file_name' => $validName === null
+                        ? null
+                        : self::capFilenameBytes($validName, self::LABEL_MAX_BYTES),
                     'cd_number' => is_int($rawFile['cd_number'] ?? null) ? $rawFile['cd_number'] : 1,
                 ];
             }
@@ -4463,18 +4506,31 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             $featureDetails = is_array($attributes['feature_details'] ?? null) ? $attributes['feature_details'] : [];
 
             $primaryFile = $files[0];
-            // Both inherit the `file_name` strict-UTF-8 gate above: the name is
-            // either a validated string or the synthesized fallback, and the
-            // format is derived from the validated string or the whitelisted
-            // preferred format.
-            $filename = $primaryFile['file_name'] ?? "subtitle.{$preferredFormat}";
-            $format = self::formatFromFilename($primaryFile['file_name']) ?? $preferredFormat;
+            // The raw *Raws take subtitleFormat as free caller text, so the
+            // fallback arm is gated here too: an out-of-domain preferred
+            // format resolves to the default rather than being synthesized
+            // into the row's name and format label (finding 012).
+            $preferred = self::formatDomain($preferredFormat) ?? self::DEFAULT_FORMAT;
+            // Both inherit the `file_name` gates above: the name is either a
+            // strict-UTF-8, label-budget-capped string or the synthesized
+            // fallback, and the format is derived from the validated string
+            // or the gated preferred format.
+            $filename = $primaryFile['file_name'] ?? "subtitle.{$preferred}";
+            $format = self::formatFromFilename($primaryFile['file_name']) ?? $preferred;
             $languageRaw = $attributes['language'] ?? null;
             // Gate and store the SAME trimmed value: an untrimmed ' en ' would
             // pass an emptiness check yet reach host language filters as a
             // code that never equals 'en'.
             $languageCode = is_string($languageRaw) ? trim($languageRaw) : '';
-            if ($languageCode === '' || self::strictUtf8Field($languageCode) === null) {
+            // Bound, not truncate (finding 012): past LANGUAGE_MAX_BYTES the
+            // value is payload wearing a language's key — a chopped code
+            // would name a language that exists nowhere — so the row is
+            // refused exactly like an empty or malformed one.
+            if (
+                $languageCode === ''
+                || strlen($languageCode) > self::LANGUAGE_MAX_BYTES
+                || self::strictUtf8Field($languageCode) === null
+            ) {
                 // Parse-boundary fail-fast: a result without a usable language
                 // is skipped, never relabeled a default — a fabricated 'en'
                 // would pass host language filters with wrong-language text,
@@ -4542,6 +4598,11 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     /**
      * Derive a lowercase subtitle format from a file's extension.
      *
+     * The extension must be in the format-label domain
+     * ({@see self::formatDomain()}): the download path whitelists its
+     * formats, and the search path mirrors that — an `exe` no longer sails
+     * through as a format label (finding 012).
+     *
      * @param string|null $filename Subtitle file name (e.g. "Movie.srt"), or null.
      *
      * @return non-empty-string|null Lowercase extension without the leading dot, or null.
@@ -4556,7 +4617,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
 
         $extension = strtolower(pathinfo($filename, PATHINFO_EXTENSION));
 
-        return $extension === '' ? null : $extension;
+        return $extension === '' ? null : self::formatDomain($extension);
     }
 
     /**
@@ -4918,9 +4979,18 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             // 010), and every string field arrives strict-UTF-8: the encoding
             // gate lives once, at the boundary in filterSubtitles(), which is
             // the only producer of these rows.
+            //
+            // The label domain is re-proven HERE, not assumed from upstream
+            // (finding 012): an oversized language, an unshaped format or an
+            // over-budget release name drops or caps the row even when a
+            // future caller feeds mapCandidates() from a second source.
             $language = self::scrubRequiredField($row['language']);
-            $format = self::scrubRequiredField($row['format']);
-            if ($language === null || $format === null) {
+            $format = self::formatDomain(self::scrubControlChars($row['format']));
+            if (
+                $language === null
+                || $format === null
+                || strlen($language) > self::LANGUAGE_MAX_BYTES
+            ) {
                 continue;
             }
 
@@ -4928,7 +4998,10 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
                 provider: self::SOURCE_NAME,
                 language: $language,
                 downloadId: $downloadId,
-                releaseName: self::scrubControlChars($row['filename']),
+                releaseName: self::capFilenameBytes(
+                    self::scrubControlChars($row['filename']),
+                    self::LABEL_MAX_BYTES,
+                ),
                 format: $format,
                 matchedBy: $matchedBy,
                 rating: $row['rating'],
@@ -5175,12 +5248,15 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *
      * @param string $name A filename already control-scrubbed (never empty of
      *        substance — the caller's degenerate guard runs after this).
+     * @param int    $budget Byte ceiling; defaults to the filename budget and
+     *        takes the wider label budget on the search side (finding
+     *        opensubtitles-012).
      *
-     * @return string The name, capped at FILENAME_MAX_BYTES on a char boundary.
+     * @return string The name, capped at $budget on a char boundary.
      */
-    private static function capFilenameBytes(string $name): string
+    private static function capFilenameBytes(string $name, int $budget = self::FILENAME_MAX_BYTES): string
     {
-        if (strlen($name) <= self::FILENAME_MAX_BYTES) {
+        if (strlen($name) <= $budget) {
             return $name;
         }
 
@@ -5188,13 +5264,46 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         $suffix = $extension === '' ? '' : '.' . $extension;
 
         // The extension itself already blows the budget: a bare cut wins.
-        if (strlen($suffix) >= self::FILENAME_MAX_BYTES) {
-            return (string) mb_strcut($name, 0, self::FILENAME_MAX_BYTES, 'UTF-8');
+        if (strlen($suffix) >= $budget) {
+            return (string) mb_strcut($name, 0, $budget, 'UTF-8');
         }
 
-        $stem = (string) mb_strcut($name, 0, self::FILENAME_MAX_BYTES - strlen($suffix), 'UTF-8');
+        $stem = (string) mb_strcut($name, 0, $budget - strlen($suffix), 'UTF-8');
 
-        return $stem === '' ? substr($name, 0, self::FILENAME_MAX_BYTES) : $stem . $suffix;
+        return $stem === '' ? substr($name, 0, $budget) : $stem . $suffix;
+    }
+
+    /**
+     * Gate a format LABEL to the search-side domain.
+     *
+     * The acceptance names two clauses: the shape bound
+     * {@see self::FORMAT_DOMAIN_PATTERN} and the mirror of the download
+     * whitelist ({@see ALLOWED_FORMATS}). The shape alone would still admit
+     * `exe` — three lowercase bytes — so the binding gate is the whitelist,
+     * with the shape checked first as the documented outer bound. Anything
+     * else resolves to null: dropped, or fallen back by the caller
+     * (finding opensubtitles-012).
+     *
+     * @param string $candidate Label to gate (extension or preferred format).
+     *
+     * @return non-empty-string|null The whitelisted format, or null.
+     */
+    private static function formatDomain(string $candidate): ?string
+    {
+        $label = strtolower(trim($candidate));
+
+        if (preg_match(self::FORMAT_DOMAIN_PATTERN, $label) !== 1) {
+            return null;
+        }
+
+        // Explicit membership walk, the way normalizeFormat() proves it.
+        foreach (self::ALLOWED_FORMATS as $allowed) {
+            if ($label === $allowed) {
+                return $allowed;
+            }
+        }
+
+        return null;
     }
 
     /**

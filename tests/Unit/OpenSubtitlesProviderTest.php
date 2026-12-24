@@ -6161,6 +6161,224 @@ final class OpenSubtitlesProviderTest extends TestCase
     }
 
     // ---------------------------------------------------------------------
+    // Search-side label bounds: capped releaseName, bounded language,
+    // shaped format and narrowed `files` keys on BOTH search paths
+    // (finding opensubtitles-012)
+    // ---------------------------------------------------------------------
+
+    #[DataProvider('formatDomainProvider')]
+    public function test_format_from_filename_enforces_the_format_domain(string $filename, ?string $expected): void
+    {
+        // The download path whitelists its formats; the search path must at
+        // least refuse anything that is not format-shaped — 'exe' sailed
+        // through here while a real extension run of bytes is just payload.
+        $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'formatFromFilename');
+        $method->setAccessible(true);
+
+        $this->assertSame($expected, $method->invoke(null, $filename));
+    }
+
+    /** @return array<string, array{0: string, 1: ?string}> */
+    public static function formatDomainProvider(): array
+    {
+        return [
+            'in-domain extension derives the format' => ['movie.srt', 'srt'],
+            'uppercase folds then passes' => ['movie.SRT', 'srt'],
+            'every whitelisted format passes' => ['movie.vtt', 'vtt'],
+            'exe sails no more' => ['movie.exe', null],
+            // The whitelist mirror is the binding gate: three lowercase bytes
+            // satisfy the shape bound yet are not a subtitle format.
+            'in-shape but off-whitelist is refused' => ['movie.abcdefghij', null],
+            'punctuation in the extension is refused' => ['movie.srt!', null],
+            'space in the extension is refused' => ['movie.s rt', null],
+            'non-ascii extension is refused' => ["movie.\u{65E5}\u{672C}", null],
+            'kilobyte extension run is refused' => ['movie.' . str_repeat('a', 1024), null],
+        ];
+    }
+
+    public function test_filter_subtitles_caps_labels_and_refuses_oversized_language_on_the_raw_path(): void
+    {
+        // The hostile-KB-row pin on the raw search surface: a kilobyte
+        // file_name, an 'exe' extension, an oversized language and smuggled
+        // extra `files` keys must all be dead at this boundary — the host
+        // persists these rows' labels without passing through the DTO.
+        $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'filterSubtitles');
+        $method->setAccessible(true);
+
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+
+        $raw = [
+            [
+                'id' => '1',
+                'attributes' => [
+                    'language' => 'en',
+                    'download_count' => 10,
+                    'files' => [[
+                        'file_id' => 11,
+                        'cd_number' => 1,
+                        'file_name' => str_repeat('x', 2000) . '.srt',
+                        'extra_key' => str_repeat('E', 1000),
+                    ]],
+                ],
+            ],
+            // The finding's own example: an .exe name must not become a format.
+            [
+                'id' => '2',
+                'attributes' => [
+                    'language' => 'en',
+                    'download_count' => 9,
+                    'files' => [['file_id' => 12, 'cd_number' => 1, 'file_name' => 'movie.exe']],
+                ],
+            ],
+            // A language past the BCP-47 domain is payload, not a code.
+            [
+                'id' => '3',
+                'attributes' => [
+                    'language' => 'en-' . str_repeat('z', 40),
+                    'download_count' => 8,
+                    'files' => [['file_id' => 13, 'cd_number' => 1, 'file_name' => 'ok.srt']],
+                ],
+            ],
+        ];
+
+        $result = self::listOfHashes($method->invoke($provider, $raw, 'srt'), 'filterSubtitles result');
+
+        $this->assertCount(2, $result, 'the oversized-language row is refused, not truncated');
+
+        // Downloads-descending order puts row 1 first.
+        $this->assertLessThanOrEqual(
+            512,
+            strlen(self::stringOf($result[0]['filename'], 'filename')),
+            'the raw-path filename carries the 512B label budget',
+        );
+        $this->assertSame(
+            // The cap keeps the extension: the stem is cut to 512 − 4 bytes.
+            [['file_id' => 11, 'file_name' => str_repeat('x', 508) . '.srt', 'cd_number' => 1]],
+            self::listOfHashes($result[0]['files'], 'files rows'),
+            'files rows keep the documented keys only (no smuggled payload) capped to the label budget',
+        );
+        $this->assertSame(
+            'srt',
+            $result[0]['format'],
+            'the extension survives the cap, so the derived format does not change',
+        );
+
+        $this->assertSame(
+            'srt',
+            $result[1]['format'],
+            'an out-of-domain extension falls back to the preferred format',
+        );
+        $this->assertSame(
+            'movie.exe',
+            $result[1]['filename'],
+            'the name is kept verbatim — the gate shapes the format label, not the filename',
+        );
+    }
+
+    public function test_filter_subtitles_gates_the_host_supplied_preferred_format(): void
+    {
+        // The *Raw surface takes subtitleFormat as free caller text; it is
+        // synthesized into rows, so it must be shaped at this boundary the
+        // way normalizeFormat() shapes the setting at the config boundary.
+        $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'filterSubtitles');
+        $method->setAccessible(true);
+
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+
+        $raw = [
+            [
+                'id' => '1',
+                'attributes' => [
+                    'language' => 'en',
+                    'download_count' => 5,
+                    // No usable name: the row is synthesized from the
+                    // preferred format, which is the arm under test.
+                    'files' => [['file_id' => 11, 'cd_number' => 1]],
+                ],
+            ],
+        ];
+
+        foreach (['exe', str_repeat('a', 2000)] as $hostile) {
+            $result = self::listOfHashes($method->invoke($provider, $raw, $hostile), 'filterSubtitles result');
+
+            $this->assertSame(
+                'srt',
+                $result[0]['format'],
+                'an out-of-domain preferred format resolves to the default, never into the row',
+            );
+            $this->assertSame('subtitle.srt', $result[0]['filename'], 'the synthesized name carries the gated format');
+        }
+    }
+
+    public function test_map_candidates_refuses_rows_outside_the_label_domain(): void
+    {
+        // The same bounds re-proven at the contract boundary: mapCandidates
+        // must not mint a DTO from an oversized language, an unshaped format
+        // or an over-budget release name, whoever produced the row.
+        $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'mapCandidates');
+        $method->setAccessible(true);
+
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+
+        $row = static function (array $overrides): array {
+            return array_merge([
+                'id' => '1',
+                'language' => 'en',
+                'format' => 'srt',
+                'downloads' => 10,
+                'filename' => 'movie.srt',
+                'imdb_id' => null,
+                'file_id' => 4242,
+                'rating' => null,
+                'hearing_impaired' => false,
+                'fps' => null,
+                'files' => [['file_id' => 4242, 'file_name' => 'movie.srt', 'cd_number' => 1]],
+            ], $overrides);
+        };
+
+        $result = self::candidatesOf($method->invoke($provider, [
+            $row(['language' => 'en-' . str_repeat('z', 40)]),
+            $row(['format' => 'exe']),
+            $row(['filename' => str_repeat('x', 2000) . '.srt']),
+        ], 'hash'), 'mapCandidates result');
+
+        $this->assertCount(1, $result, 'the oversized-language and unshaped-format rows are refused');
+        $this->assertLessThanOrEqual(512, strlen($result[0]->releaseName), 'releaseName carries the 512B label budget');
+    }
+
+    public function test_contract_search_bounds_labels_on_a_hostile_kilobyte_row(): void
+    {
+        // The hostile-KB-row pin on the contract search path, end to end.
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $history = [];
+        $this->installFakeTransport($provider, [
+            self::response(200, (string) json_encode([
+                'data' => [
+                    [
+                        'id' => '1',
+                        'attributes' => [
+                            'language' => 'en',
+                            'download_count' => 9,
+                            'files' => [
+                                ['file_id' => 101, 'cd_number' => 1, 'file_name' => str_repeat('x', 2000) . '.srt'],
+                                ['file_id' => 102, 'cd_number' => 2, 'file_name' => 'evil.exe', 'junk' => str_repeat('K', 1024)],
+                            ],
+                        ],
+                    ],
+                ],
+            ])),
+        ], $history);
+
+        $provider->onEnable($this->stubContainer());
+        $candidates = $provider->searchByImdbId('tt1234567', ['en']);
+
+        $this->assertCount(1, $candidates);
+        $this->assertLessThanOrEqual(512, strlen($candidates[0]->releaseName), 'a kilobyte file_name arrives as a bounded label');
+        $this->assertSame('srt', $candidates[0]->format, 'the row keeps the format its real extension derives');
+        $this->assertLessThanOrEqual(35, strlen($candidates[0]->language), 'language sits inside the BCP-47 bound');
+    }
+
+    // ---------------------------------------------------------------------
     // Shared SubtitleSourceInterface contract (Wave 3 F3)
     // ---------------------------------------------------------------------
 
