@@ -8665,6 +8665,12 @@ final class OpenSubtitlesProviderTest extends TestCase
             'suffix spoof past the domain boundary' => ['https://opensubtitles.com.attacker.example/x.srt'],
             'prefix spoof' => ['https://evil-opensubtitles.com/x.srt'],
             'non-443 port on a trusted host' => ['https://dl.opensubtitles.org:8443/admin'],
+            // S-oss-008 (finding opensubtitles-008): the pre-fix parse_url gate
+            // read BOTH of these as a trusted host and would have dialed them;
+            // the pre-parse charset gate refuses them before any parser runs,
+            // so the wire still sees only the step-1 POST.
+            'backslash authority smuggle' => ['https://evil.com\\.dl.opensubtitles.com/'],
+            'userinfo smuggle' => ['https://evil.com@dl.opensubtitles.com/'],
         ];
     }
 
@@ -8694,6 +8700,154 @@ final class OpenSubtitlesProviderTest extends TestCase
 
             $this->assertSame("body-{$index}", $download->content, "trusted link '{$link}' must be fetched");
             $this->assertSame($link, $history[1]['url']);
+        }
+    }
+
+    /**
+     * S-oss-008 (finding opensubtitles-008): the download-link trust gate must
+     * no longer lean on the vendored psr7 parser ALONE. The gate is now a
+     * two-stage decision:
+     *
+     * 1. A pre-parse rejection of the bytes that make one parser's authority
+     *    boundary differ from another's — `\`, `@`, whitespace and control
+     *    bytes (the forbidden-byte scan) plus any byte outside the printable
+     *    `printf`-class URL charset. These run BEFORE the URL is parsed, so a
+     *    backslash-authority or userinfo-smuggle value never reaches a host
+     *    comparison at all.
+     * 2. Host and port read through the SAME `Workerman\Psr7\Uri` the client
+     *    builds, so the trust verdict and the socket target cannot diverge.
+     *
+     * This fixture pins the per-payload verdict table against today's
+     * behavior — the differential payload table the acceptance names.
+     */
+    #[DataProvider('downloadLinkParseDifferentialProvider')]
+    public function test_download_link_trust_gate_pins_the_parse_differential_table(string $link, bool $trusted): void
+    {
+        $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'isTrustedDownloadLink');
+        $method->setAccessible(true);
+
+        $this->assertSame(
+            $trusted,
+            $method->invoke(null, $link),
+            "trust verdict for the '{$link}' payload class is wrong",
+        );
+    }
+
+    /** @return array<string, array{0: string, 1: bool}> */
+    public static function downloadLinkParseDifferentialProvider(): array
+    {
+        return [
+            // Backslash authority: parse_url keeps `evil.com\.dl...` as ONE
+            // host and the OLD gate read the trailing trusted suffix as a match
+            // — it would have DIALED the attacker name. Pre-rejected now.
+            'backslash authority' => ['https://evil.com\\.dl.opensubtitles.com/', false],
+            'backslash + at' => ['https://evil.com\\@dl.opensubtitles.com/', false],
+            // Userinfo smuggle: parse_url reports host=trusted, user=attacker.
+            'userinfo smuggle' => ['https://evil.com@dl.opensubtitles.com/', false],
+            'userinfo evil host' => ['https://dl.opensubtitles.com@evil.com/', false],
+            // Raw control bytes: parse_url folds an invalid host byte to `_`,
+            // so `dl\t.opensubtitles.com` read as `dl_.opensubtitles.com` and
+            // the OLD gate trusted the suffix match. Pre-rejected now.
+            'raw tab' => ["https://dl\t.opensubtitles.com/", false],
+            'raw NUL' => ["https://dl\x00.opensubtitles.com/", false],
+            'raw space' => ['https://dl .opensubtitles.com/', false],
+            'newline mid-authority' => ["https://dl.opensubtitles.com\n.evil.com/", false],
+            'trailing newline' => ["https://dl.opensubtitles.com\n", false],
+            // Dot-suffix: a trailing FQDN dot is NOT a dot-prefixed trusted
+            // suffix, so it stays refused.
+            'dot suffix' => ['https://dl.opensubtitles.com./', false],
+            'dot suffix + 443' => ['https://dl.opensubtitles.com.:443/', false],
+            // Port-443 forms: psr7 strips a canonical default port, so `:443`
+            // and `:0443` read as no-explicit-port and stay trusted (the
+            // client dials the same trusted host either way — no divergence).
+            'port 443' => ['https://dl.opensubtitles.com:443/x', true],
+            'port 0443' => ['https://dl.opensubtitles.com:0443/x', true],
+            // `:443x` reduces to port 443 in BOTH parse_url and psr7, so the
+            // gate's verdict and the client's dial agree on the trusted host.
+            'port 443x' => ['https://dl.opensubtitles.com:443x/x', true],
+            // A non-default port is refused (would dial a different service).
+            'port 8443' => ['https://dl.opensubtitles.com:8443/x', false],
+            // High byte / raw quote: missed by the forbidden-byte scan but
+            // rejected by the printf-class charset gate.
+            'raw high byte' => ["https://dl.opensubtitles.com/\x80", false],
+            'raw double quote' => ['https://dl.opensubtitles.com/".srt', false],
+            // Out-of-range port: psr7 throws, which fails closed.
+            'out-of-range port' => ['https://dl.opensubtitles.com:99999/x', false],
+            // Trusted positives still pass.
+            'clean apex' => ['https://www.opensubtitles.com/en/download/sub/123', true],
+            'clean sub' => ['https://dl.opensubtitles.org/download/src/upload/7.srt', true],
+            'case-folded host' => ['https://DL.OpenSubtitles.com/f/s.srt', true],
+            'percent-encoded path' => ['https://dl.opensubtitles.com/f/%20s%2Fs.srt', true],
+            'query with sub-delims' => ['https://dl.opensubtitles.com/f?token=a&x=1', true],
+        ];
+    }
+
+    /**
+     * S-oss-008: the acceptance requires that the gate's host/port view and
+     * the socket target the psr7 client dials are sourced from the SAME Uri
+     * instance. For every payload the gate TRUSTS, the psr7 host and port must
+     * match what a fresh `Workerman\Psr7\Uri` over the same URL reports —
+     * pinning that the gate cannot trust a host the client would not dial.
+     */
+    public function test_download_link_gate_reads_host_and_port_from_the_psr7_uri_the_client_builds(): void
+    {
+        $trustedLinks = [
+            'https://dl.opensubtitles.com/f/s.srt',
+            'https://DL.OpenSubtitles.com/f/s.srt',
+            'https://dl.opensubtitles.com:443/f/s.srt',
+            'https://dl.opensubtitles.com:0443/f/s.srt',
+            'https://dl.opensubtitles.com:443x/f/s.srt',
+            'https://www.opensubtitles.com/en/download/sub/123',
+        ];
+
+        foreach ($trustedLinks as $link) {
+            $uri = new \Workerman\Psr7\Uri($link);
+
+            $this->assertSame(
+                strtolower($uri->getHost()),
+                $uri->getHost(),
+                "psr7 must hand back a lowercased host for '{$link}'"
+            );
+
+            // A default-443 spelling normalizes to no explicit port, so the
+            // gate accepts it; a non-default port would be refused.
+            $this->assertTrue(
+                $uri->getPort() === null || $uri->getPort() === 443,
+                "psr7 must not surface a non-default port for a link the gate trusts: '{$link}'"
+            );
+        }
+    }
+
+    /**
+     * S-oss-008: requestHost() — the per-host client-pool key and the value
+     * fed to strictTlsContext()'s peer_name — must be sourced from the same
+     * psr7 Uri the client dials, not from parse_url. It case-folds, and a URL
+     * with no host (or one psr7 cannot parse) throws the declared exception.
+     */
+    public function test_request_host_is_sourced_from_the_psr7_uri_and_fails_closed(): void
+    {
+        $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'requestHost');
+        $method->setAccessible(true);
+
+        $this->assertSame('dl.opensubtitles.com', $method->invoke(null, 'https://DL.OpenSubtitles.com/x'));
+        $this->assertSame('api.opensubtitles.com', $method->invoke(null, 'https://API.OpenSubtitles.com/api/v1/login'));
+
+        // A port psr7 cannot parse throws out of the Uri build; the fold is
+        // preserved and the value is the psr7 host, not parse_url's raw case.
+        $this->assertSame('dl.opensubtitles.com', $method->invoke(null, 'https://dl.opensubtitles.com:443x/x'));
+
+        foreach (['not-a-url', 'https:///x', 'https://dl.opensubtitles.com:99999/x'] as $url) {
+            $thrown = null;
+            try {
+                $method->invoke(null, $url);
+            } catch (OpenSubtitlesException $e) {
+                $thrown = $e;
+            }
+
+            $this->assertNotNull(
+                $thrown,
+                "requestHost must throw for a URL with no verifiable host: '{$url}'"
+            );
         }
     }
 

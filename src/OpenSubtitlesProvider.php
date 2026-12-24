@@ -29,6 +29,7 @@ use Workerman\Connection\AsyncTcpConnection;
 use Workerman\Http\Client;
 use Workerman\Http\ConnectionPool;
 use Workerman\Http\Response;
+use Workerman\Psr7\Uri;
 
 /**
  * OpenSubtitles subtitle provider for Phlix.
@@ -156,6 +157,52 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * @var list<string>
      */
     private const DOWNLOAD_LINK_TRUST_DOMAINS = ['opensubtitles.com', 'opensubtitles.org'];
+
+    /**
+     * Bytes a response-supplied download link may never carry, refused
+     * BEFORE any URL is parsed (finding opensubtitles-008). Each one makes the
+     * authority boundary ambiguous between one parser and the next, so the
+     * trust decision and the socket target could disagree about which host is
+     * actually dialed:
+     * - `\` — read as a path separator by some URL consumers but kept inside
+     *   the host by PHP's parse_url, so `evil.com\.trusted` can look like a
+     *   trusted-suffix host to the gate while the client dials the attacker
+     *   name (the backslash-authority differential).
+     * - `@` — the userinfo separator; `attacker@trusted` hands the parser the
+     *   trusted host while the authority still carries attacker-controlled
+     *   userinfo (the userinfo-smuggle differential).
+     * - whitespace and control bytes — stripped, replaced (PHP's parse_url
+     *   folds an invalid host byte to `_`) or kept inconsistently by different
+     *   parsers, and a bare CR/LF is a request-line injection.
+     * A download link is a plain `https://host/path` with no userinfo and no
+     * reason to name any of these, so the whole class is refused up front and
+     * never reaches parse_url, the psr7 Uri the client builds, or the socket.
+     *
+     * @since 0.7.0
+     */
+    private const DOWNLOAD_LINK_FORBIDDEN_BYTE_PATTERN = '%[\\\\@\s\x00-\x1F\x7F]%';
+
+    /**
+     * The `printf`-class charset gate for a download link: the value must be
+     * `https://` followed by nothing but RFC 3986 characters that are safe to
+     * echo — unreserved, percent, the sub-delimiters and `:@/?#` — with no
+     * byte outside that set (finding opensubtitles-008). It is the positive
+     * companion to {@see DOWNLOAD_LINK_FORBIDDEN_BYTE_PATTERN}: the forbidden-
+     * byte scan removes the ambiguous authority characters, this allowlist
+     * additionally refuses any high/C1 byte, a raw `"`, `<`, `>`, backtick or
+     * `{`/`}`/`|`, and anything else neither a legal URL character nor
+     * printable. The two are complementary and both load-bearing: `@` passes
+     * the charset but is denied by the forbidden scan, and a raw 0x80 byte is
+     * missed by the forbidden scan but rejected by the charset.
+     *
+     * The `D` modifier is load-bearing: without it PCRE's `$` matches before a
+     * trailing newline, so a link ending in `\n` would slip the charset. The
+     * forbidden-byte scan already catches that newline, and `D` keeps this
+     * gate self-contained.
+     *
+     * @since 0.7.0
+     */
+    private const DOWNLOAD_LINK_CHARSET_PATTERN = '{^https://[\w.~%/:@?#\[\]!$&\'()*+,;=-]+$}D';
 
     /**
      * Environment variable an operator sets to the path of a PEM CA bundle to
@@ -3560,6 +3607,30 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * dial the trusted name's TLS origin on an attacker-chosen service port,
      * so only the default port (or none) is accepted.
      *
+     * The link is response-supplied, so its bytes are attacker-influenceable
+     * and the danger is not the well-formed host but a value that the trust
+     * gate and the HTTP client PARSE DIFFERENTLY (finding opensubtitles-008).
+     * Two measures close that gap:
+     *
+     * 1. The forbidden-byte scan ({@see DOWNLOAD_LINK_FORBIDDEN_BYTE_PATTERN})
+     *    and the `printf`-class charset gate
+     *    ({@see DOWNLOAD_LINK_CHARSET_PATTERN}) run FIRST, before any URL is
+     *    parsed. A link carrying `\`, `@`, whitespace or a control byte — or
+     *    any byte outside the printable URL class — is refused outright, so
+     *    the characters that make one parser's authority boundary differ from
+     *    another's never reach a comparison at all.
+     * 2. Host and port are then read through a `Workerman\Psr7\Uri` — the
+     *    same class {@see \Workerman\Http\Request} wraps around the URL and
+     *    whose `getHost()`/`getPort()` its `connect()` dials. Leaning on
+     *    PHP's `parse_url()` here let the trust decision and the socket target
+     *    diverge on exactly the malformed inputs this gate exists to police;
+     *    sourcing both from psr7 means a link the gate trusts is dialled at
+     *    the host and port psr7 normalizes it to. psr7 lowercases the host and
+     *    strips a default `443`, so `:443` and `:0443` read as the canonical
+     *    no-explicit-port case (accepted) while `:8443` survives as a
+     *    non-default port (refused). A URL psr7 cannot parse throws here just
+     *    as it would when the client builds its request, and fails closed.
+     *
      * Unparseable and empty hosts fail closed. A trusted name whose DNS
      * answer points at a private address remains an upstream/DNS posture
      * question outside this plugin: a check-then-dial resolution probe would
@@ -3570,18 +3641,41 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      */
     private static function isTrustedDownloadLink(string $url): bool
     {
-        $host = parse_url($url, PHP_URL_HOST);
-        if (!is_string($host) || $host === '') {
+        // Pre-reject the parse-differential classes BEFORE any URL is parsed.
+        // The forbidden-byte scan and the charset allowlist are complementary:
+        // `@` is a legal URL character (passes the charset) but is a userinfo
+        // smuggle (denied by the scan), while a raw high byte slips the scan
+        // but is rejected by the charset. Either refusal returns false without
+        // ever handing the value to a parser.
+        if (preg_match(self::DOWNLOAD_LINK_FORBIDDEN_BYTE_PATTERN, $url) === 1) {
             return false;
         }
 
-        $port = parse_url($url, PHP_URL_PORT);
+        if (preg_match(self::DOWNLOAD_LINK_CHARSET_PATTERN, $url) !== 1) {
+            return false;
+        }
+
+        // Compare host and port through the psr7 Uri the client will build, so
+        // the gate's view and the dial's view cannot diverge. An unparseable
+        // URL throws exactly as it would at request-build time; fail closed.
+        try {
+            $uri = new Uri($url);
+        } catch (Throwable) {
+            return false;
+        }
+
+        $host = $uri->getHost();
+        if ($host === '') {
+            return false;
+        }
+
+        $port = $uri->getPort();
         if ($port !== null && $port !== 443) {
             return false;
         }
 
-        $host = strtolower($host);
-
+        // psr7's filterHost() already lowercases the host, so the case-fold
+        // identity the pool and isApiOrigin() rely on is preserved here.
         foreach (self::DOWNLOAD_LINK_TRUST_DOMAINS as $domain) {
             if ($host === $domain || str_ends_with($host, '.' . $domain)) {
                 return true;
@@ -4287,22 +4381,27 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     /**
      * The target host of `$url` — the key of the per-host client map.
      *
-     * The host is case-folded, which completes the normalization law the two
-     * trust predicates already obey ({@see isApiOrigin()} and
-     * {@see isTrustedDownloadLink()}): DNS names are case-insensitive, so
-     * `Api.OpenSubtitles.com` and `api.opensubtitles.com` are ONE host and
-     * must be served by ONE strict-TLS client. `parse_url()` hands back the
-     * case the URL carries and download-link hosts are upstream-supplied, so
-     * an exact-case key turns every fresh spelling of one name into a new map
-     * entry — an LRU churn that evicts live clients over a spelling, and a
-     * pool identity that disagrees with the credential decision taken for the
-     * same host a line earlier. The fold is identity-preserving for TLS:
-     * certificate name comparison is case-insensitive for DNS names and SNI
-     * hostnames are conventionally lowercase, so `peer_name`/`server_name`
-     * carry the same name, folded.
+     * The host is read through a `Workerman\Psr7\Uri` (finding
+     * opensubtitles-008) — the same class {@see \Workerman\Http\Request} wraps
+     * around the URL and whose `getHost()` its `connect()` dials — so the map
+     * key, the strict-TLS `peer_name` and the socket target are ONE normalized
+     * host rather than three parsers that could disagree. psr7 lowercases the
+     * host, which completes the normalization law the trust predicates already
+     * obey ({@see isApiOrigin()} and {@see isTrustedDownloadLink()}): DNS names
+     * are case-insensitive, so `Api.OpenSubtitles.com` and
+     * `api.opensubtitles.com` are ONE host and must be served by ONE strict-TLS
+     * client. An exact-case key would turn every fresh spelling of one name
+     * into a new map entry — an LRU churn that evicts live clients over a
+     * spelling, and a pool identity that disagrees with the credential
+     * decision taken for the same host a line earlier. The fold is
+     * identity-preserving for TLS: certificate name comparison is
+     * case-insensitive for DNS names and SNI hostnames are conventionally
+     * lowercase, so `peer_name`/`server_name` carry the same name, folded.
      *
-     * @throws OpenSubtitlesException When the URL carries no host to verify.
-     *     The raw URL is named only through {@see safeMessageExcerpt()}
+     * @throws OpenSubtitlesException When the URL carries no host to verify,
+     *     or when psr7 cannot parse it at all — the same failure the client
+     *     would hit building its request, surfaced here through the declared
+     *     class. The raw URL is named only through {@see safeMessageExcerpt()}
      *     (finding 013): a response-supplied URL must never pad a failure
      *     surface to its own length or forge log lines through it.
      *
@@ -4310,15 +4409,25 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      */
     private static function requestHost(string $url): string
     {
-        $host = parse_url($url, PHP_URL_HOST);
-        if (!is_string($host) || $host === '') {
+        try {
+            $host = (new Uri($url))->getHost();
+        } catch (Throwable) {
             throw new OpenSubtitlesException(
                 'HTTP request URL carries no host to verify: '
                 . self::safeMessageExcerpt($url, self::URL_EXCERPT_BYTES),
             );
         }
 
-        return strtolower($host);
+        if ($host === '') {
+            throw new OpenSubtitlesException(
+                'HTTP request URL carries no host to verify: '
+                . self::safeMessageExcerpt($url, self::URL_EXCERPT_BYTES),
+            );
+        }
+
+        // psr7's filterHost() already lowercases; the value is returned as the
+        // client itself will dial it.
+        return $host;
     }
 
     /**
