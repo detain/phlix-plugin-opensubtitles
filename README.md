@@ -294,8 +294,8 @@ what they mean (the literal message each exception carries):
   ``Downloaded subtitle content carries NUL/ESC control bytes``,
   ``Downloaded subtitle content carries directional formatting controls``.
 - **Timeout** — ``HTTP request timed out after 30s``: the local
-  cooperative wait gave up at its 31 s bound (30 s request timeout +
-  1 s slack; the message names the 30 s constant). On a metered dial
+  wait gave up at its 31 s cooperative-wait bound (timeout + 1 s slack;
+  the message names the 30 s constant). On a metered dial
   (step-1 `POST /download`)
   the message gains the suffix ``; the request may have been processed
   upstream`` — the vendor may still have registered the download and

@@ -15,7 +15,12 @@ from git tags, reading `plugin.json` at the tag.
 > existed at all: the manifest jumped `0.2.0` → `0.3.1` directly. From here
 > on a real release cut adds a new `## [x.y.z]` section atop this history.
 
-> **Finding-ID legend.** `phlix-opensubtitles-NNN`, `phlix-plugin-opensubtitles-NNN` and a bare `finding NNN` all cite rows of this repo's review findings register (same numbering, older prefixes).
+> **Finding-ID legend.** `phlix-opensubtitles-NNN`, `phlix-plugin-opensubtitles-NNN`
+> and a bare `finding NNN` are citations from earlier audit generations of this
+> repo. Their numbering does not map onto the current consolidated register
+> (`opensubtitles-NNN`), and the same number can name different findings even
+> inside this file — read each citation against the entry its own bullet
+> describes, not as a register row.
 > `S-opensub-NN` cites a step of the review→code queue, not a finding.
 
 > **Errata (2026-12-23).** The first `[Unreleased]` bullet calls the 30 s
