@@ -39,13 +39,16 @@ the Phlix admin UI:
 
      GitHub answers that URL shape with the single vetted
      `codeload.github.com` redirect hop the installer follows. The hop
-     landed on the server's master branch on 2026-11-05 (`45922861`)
-     and no server release tag carries it yet — on an older released
-     build a URL install is refused with a redirect error until the
-     host is updated (in a server checkout,
+     landed on `detain/phlix-server`'s master branch on 2026-11-05
+     (`45922861`) and, as of 2026-12-23, no release tag of that repo
+     carries it — on an older released build a URL install is refused
+     with a redirect error until the host is updated (in a
+     `detain/phlix-server` checkout,
      `git describe --contains 45922861` names the first tag built at or
-     after the cure; today it errors — no release contains the commit
-     yet).
+     after the cure; as of that same date it errors — no release
+     contained the commit yet). This is a dated snapshot, not a
+     permanent property: re-run the probe against the server repo
+     rather than trusting this sentence.
 
 4. A raw `plugin.json` URL does **not** work with this plugin, by host
    design: the installer treats a `.json` URL as a *stub manifest* that
@@ -87,6 +90,20 @@ deadline without the awaited response settling, it writes one loud
 (`phlix-opensubtitles-005`) and the runtime verdict. A healthy host never
 sees the line: there the client's own request timeout fires the error
 callback well before the local deadline, so every wait ends settled.
+
+The ~31-second figure is a **per-dial** bound, not a per-call one. One
+business call can stack several sequential arms, each bounded at
+`HTTP_TIMEOUT_SEC + 1` (31 s): a cold authenticated download composes up
+to ~6 arms — bounded wait for an in-flight login, the step-1
+`POST /download`, a token-refresh login, the 401 retry, and the step-2
+link fetch — for a worst-case end-to-end latency of roughly **156 s**; a
+cold search composes about **93 s**. On a hooked runtime every arm
+yields normally, so these are budget ceilings an orchestrator should
+plan around, not stalls. On a non-hooked runtime one more wait sits
+*outside* the advertised bound: the vendor resolves DNS synchronously
+inside `stream_socket_client` before the plugin's cooperative wait
+arms, so a hung resolver can stall the worker past the ~31-second
+figure.
 
 `composer.json` deliberately does **not** declare `ext-swoole`: the host
 owns the runtime choice, and a platform requirement would move the
@@ -137,7 +154,14 @@ The plugin implements the `Phlix\Shared\Plugin\LifecycleInterface`, `Phlix\Share
    refreshed when it reaches its advertised expiry or the server revokes it (a
    mid-session HTTP 401 costs exactly one refresh-and-retry, never a loop); a
    confirmed credential rejection suppresses further attempts for the enable
-   cycle. Without username/password the plugin runs anonymously on the
+   cycle. Transient login failures (transport errors, HTTP 429/5xx) instead
+   arm a bounded cooldown ladder: the Nth consecutive failure skips the next
+   N−1 connect attempts — at most 8 skips — and from the second strike on
+   each failure also arms a monotonic wall-clock floor of
+   min(2^strikes, 120) s, so a library-scan burst cannot burn the skip
+   counter in seconds and re-dial a stalled auth backend. A transient
+   success clears the ladder. Without username/password the plugin runs
+   anonymously on the
    `api_key` alone — lower download limits, full search. The REST v1 API has
    **no user-agent registration endpoint**; see "User-Agent & OpenSubtitles
    ToS" below for what actually satisfies the terms.
@@ -213,10 +237,19 @@ guards on every call:
   `PHLIX_OPENSUBTITLES_CA_BUNDLE` environment variable selects the trust
   anchor; a missing or unreadable bundle fails loudly rather than
   silently disabling verification.
+- **Direct-dial egress.** The plugin wires no `proxy` option into its
+  HTTP clients and consults no `*_PROXY` environment variable, so every
+  call — API origin and download-link hosts alike — dials its target
+  directly. Hosts behind a mandatory egress proxy therefore stall into
+  the connect timeout rather than being routed; the CA-bundle variable
+  above covers TLS trust only, never routing. A
+  `PHLIX_OPENSUBTITLES_PROXY` env wiring was considered and rejected:
+  direct-dial is the declared, only supported posture.
 
 ## Known errors
 
-The exact refusal strings raised by this plugin, and what they mean:
+The most common operator-visible refusals raised by this plugin, and
+what they mean (the literal message each exception carries):
 
 - ``OpenSubtitles provider is not enabled`` — the plugin is installed
   but still disabled: installing only persists the plugin row (Install
@@ -231,6 +264,28 @@ The exact refusal strings raised by this plugin, and what they mean:
 - ``HTTP response exceeded the 10 MiB cap`` — a download-link transfer
   grew past `MAX_RESPONSE_BYTES` and was aborted (Runtime guards); the
   oversized response is never buffered.
+- **Download-link gate refusals** — the step-1 link is admitted only if
+  it fits the 2048-byte cap, is an `https://` URL, and names an
+  OpenSubtitles-domain host (Runtime guards); anything else is refused
+  before any fetch:
+  ``OpenSubtitles download link is too long to fetch: it exceeds the 2048-byte admission cap; refusing the fetch``,
+  ``OpenSubtitles download link is not an HTTPS URL; refusing an in-the-clear fetch``,
+  ``OpenSubtitles download link names a host outside the OpenSubtitles trust domain; refusing the fetch``.
+- **Content-gate refusals** — a fetched subtitle body must be renderable
+  text: ``Downloaded subtitle content is not valid UTF-8``,
+  ``Downloaded subtitle content carries NUL/ESC control bytes``,
+  ``Downloaded subtitle content carries directional formatting controls``.
+- **Timeout** — ``HTTP request timed out after 30s``: the local
+  cooperative wait gave up. On a metered dial (step-1 `POST /download`)
+  the message gains the suffix ``; the request may have been processed
+  upstream`` — the vendor may still have registered the download and
+  spent the quota unit, so treat a retry of that shape as at-least-once.
+- **HTTP-status family** — a non-2xx answer surfaces shaped per call
+  site: ``Search by <context> failed: HTTP <status>`` (searches),
+  ``OpenSubtitles download failed: HTTP <status>`` (either download
+  step), or ``HTTP request failed: <transport error excerpt>``
+  (wire-level errors). `<context>` names the search key type and
+  `<status>` the HTTP code, so these families vary per call.
 
 Install-side refusals — `Stub plugin.json must contain a "source" field
 pointing at a tarball or zip.` and `Refusing to install unverified
