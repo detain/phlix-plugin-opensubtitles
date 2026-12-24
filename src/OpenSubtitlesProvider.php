@@ -281,6 +281,40 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     private const LATE_FEED_JSON_BUDGET_BYTES = 65_536;
 
     /**
+     * Maximum JSON nesting depth accepted by every provider decode
+     * (finding opensubtitles-009).
+     *
+     * The honest API envelopes — login token, search page, step-1 link —
+     * nest a handful of levels deep; 64 sits an order of magnitude above
+     * that. PHP's json_decode default is 512, so a legal-by-size body
+     * nested past the real contract (a 10 MiB `[[1,1,...]]` document)
+     * expands into hundreds of MB of intermediate arrays inside the
+     * resident worker before any caller logic can reject it. With the cap
+     * the over-deep document decodes to null at the offending level —
+     * never partially built — and rides each endpoint's existing loud
+     * "not a valid JSON envelope" refusal. The byte cap measures the
+     * wire; this measures what the wire inflates INTO.
+     */
+    private const MAX_DECODE_DEPTH = 64;
+
+    /**
+     * Row budget for one search envelope, enforced BEFORE the filter/sort
+     * loop (finding opensubtitles-009).
+     *
+     * The REST v1 gateway caps a page at 100 rows (`per_page` maximum) and
+     * this plugin never follows pagination ({@see searchSubtitles()}), so
+     * an envelope carrying more is a broken gateway or an amplification
+     * payload: a million tiny rows would otherwise walk the whole
+     * filter/sort loop — per-row field gates, the total-order usort, and
+     * the materialized copies behind them — on the way to an empty or
+     * hostile result. 1000 sits one order of magnitude above the largest
+     * honest page. An over-budget envelope fails loud as
+     * {@see OpenSubtitlesException} — never truncated to the budget,
+     * never delivered as a partial page.
+     */
+    private const MAX_ROWS = 1000;
+
+    /**
      * Chunk size (bytes) read from the head and tail of a media file for the
      * OpenSubtitles `moviehash` — 64 KiB, per the algorithm specification.
      */
@@ -1492,7 +1526,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             return;
         }
 
-        $data = json_decode($response['body'], true);
+        $data = json_decode($response['body'], true, self::MAX_DECODE_DEPTH);
         $token = null;
         if (is_array($data) && isset($data['token']) && is_string($data['token'])) {
             $token = $data['token'];
@@ -2357,7 +2391,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             throw new OpenSubtitlesException("Search by {$context} failed: HTTP " . $response['status']);
         }
 
-        $data = json_decode($response['body'], true);
+        $data = json_decode($response['body'], true, self::MAX_DECODE_DEPTH);
 
         // Fail-vs-empty separation: `[]` is
         // reserved for a parsed, valid, genuinely-empty `data` envelope. A 2xx
@@ -2376,6 +2410,24 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
 
         if (!is_array($data['data'] ?? null)) {
             $reason = 'response envelope did not include a data list';
+
+            $this->logger->error("OpenSubtitles search by {$context} failed: {$reason}");
+
+            throw new OpenSubtitlesException("Search by {$context} failed: {$reason}");
+        }
+
+        // Decode-amplification bound (finding opensubtitles-009): the REST v1
+        // gateway caps a page at 100 rows and this call never follows
+        // pagination, so an envelope over MAX_ROWS is a broken gateway or an
+        // amplification payload — a million tiny rows would otherwise walk the
+        // entire filter/sort loop below (per-row gates, the total-order usort,
+        // every materialized copy behind them) on the way to an empty or
+        // hostile page. Abort loud BEFORE the loop; never truncate to the
+        // budget, never deliver a partial page.
+        $rowCount = count($data['data']);
+        if ($rowCount > self::MAX_ROWS) {
+            $reason = 'response envelope carried ' . $rowCount . ' rows, over the '
+                . self::MAX_ROWS . '-row budget';
 
             $this->logger->error("OpenSubtitles search by {$context} failed: {$reason}");
 
@@ -2564,7 +2616,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             }
         }
 
-        $decoded = json_decode($linkResponse['body'], true);
+        $decoded = json_decode($linkResponse['body'], true, self::MAX_DECODE_DEPTH);
         /** @var array<string, mixed> $data */
         $data = is_array($decoded) ? $decoded : [];
 
@@ -3285,7 +3337,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
 
         $data = [];
         if ($response['body'] !== '') {
-            $decoded = json_decode($response['body'], true);
+            $decoded = json_decode($response['body'], true, self::MAX_DECODE_DEPTH);
             /** @var array<string, mixed> $data */
             $data = is_array($decoded) ? $decoded : [];
         }

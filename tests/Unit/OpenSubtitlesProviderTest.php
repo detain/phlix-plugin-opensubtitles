@@ -5424,6 +5424,109 @@ final class OpenSubtitlesProviderTest extends TestCase
         $provider->searchByImdbIdRaw('tt1234567');
     }
 
+    // ---------------------------------------------------------------------
+    // Decode amplification: depth cap + search row budget
+    // (review opensubtitles-009 — the 10 MiB wire cap bounds the bytes,
+    // not what they inflate INTO)
+    // ---------------------------------------------------------------------
+
+    /**
+     * The decode-amplification budgets read off the class, pinned so they
+     * cannot drift silently: depth 64, 1000 rows.
+     */
+    public function test_decode_amplification_budgets_are_pinned(): void
+    {
+        $depth = (new \ReflectionClassConstant(OpenSubtitlesProvider::class, 'MAX_DECODE_DEPTH'))->getValue();
+        $rows  = (new \ReflectionClassConstant(OpenSubtitlesProvider::class, 'MAX_ROWS'))->getValue();
+
+        $this->assertSame(64, $depth, 'the JSON depth cap is the pinned contract');
+        $this->assertSame(1000, $rows, 'the search row budget is the pinned contract');
+    }
+
+    public function test_every_provider_decode_passes_the_depth_cap(): void
+    {
+        $src = (string) file_get_contents(dirname(__DIR__, 2) . '/src/OpenSubtitlesProvider.php');
+
+        // A json_decode(..., true) call site without the explicit depth cap.
+        // Prose mentions inside docblocks (bare `json_decode()`) cannot match:
+        // the pattern demands at least one argument character before `, true`.
+        $bare = preg_match_all('/json_decode\(\s*[^()]+,\s*true\s*\)/', $src);
+
+        $this->assertSame(0, $bare, 'every provider decode must pass self::MAX_DECODE_DEPTH (finding opensubtitles-009)');
+    }
+
+    public function test_search_ten_mib_amplification_document_is_refused_by_the_depth_cap(): void
+    {
+        // A planted ~10 MiB `[[1,1,...]]` shape nested 100 levels deep — legal
+        // by the wire cap (it fits) and by PHP's default 512 depth, so the
+        // parent expands it into hundreds of MB of arrays and then reports a
+        // clean empty page. Under the cap the parser bails at level 65 —
+        // never partially built — and the envelope rides the existing loud
+        // "not a valid JSON envelope" refusal. Red at parent: returns [].
+        $depth = 100;
+        $cap   = self::responseByteCap();
+        // 9 for `{"data":[`, 2 per bracket level, 2 per `1,` pad element,
+        // 1 for the closing `1`, 2 for `]}` — stays at or below the wire cap.
+        $pad   = intdiv($cap - 11 - 2 * $depth, 2);
+        $body  = '{"data":[' . str_repeat('[', $depth) . str_repeat('1,', $pad) . '1'
+            . str_repeat(']', $depth) . ']}';
+
+        $this->assertLessThanOrEqual($cap, strlen($body), 'fixture must fit under the wire cap');
+
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $history = [];
+        $this->installFakeTransport($provider, [
+            self::response(200, $body),
+        ], $history);
+
+        $provider->onEnable($this->stubContainer());
+
+        $this->expectException(OpenSubtitlesException::class);
+        $this->expectExceptionMessageMatches('/Search by IMDb ID failed: response body was not a valid JSON envelope/');
+        $provider->searchByImdbIdRaw('tt1234567');
+    }
+
+    public function test_search_envelope_over_row_budget_aborts_before_filter_sort(): void
+    {
+        // A million-row envelope: ~7 MB of tiny rows, comfortably inside the
+        // 10 MiB wire cap. The parent walks every row through the filter loop
+        // and hands back an empty "success" page; the fix aborts loud on the
+        // row count BEFORE the filter/sort loop runs.
+        $rows = 1_000_001;
+        $body = '{"data":[' . str_repeat('[1,1],', $rows - 1) . '[1,1]]}';
+
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $history = [];
+        $this->installFakeTransport($provider, [
+            self::response(200, $body),
+        ], $history);
+
+        $provider->onEnable($this->stubContainer());
+
+        $this->expectException(OpenSubtitlesException::class);
+        $this->expectExceptionMessageMatches('/Search by IMDb ID failed: response envelope carried 1000001 rows, over the 1000-row budget/');
+        $provider->searchByImdbIdRaw('tt1234567');
+    }
+
+    public function test_search_envelope_exactly_at_row_budget_is_accepted(): void
+    {
+        // Knife-edge: the budget refuses ABOVE MAX_ROWS only — an envelope at
+        // the cap parses and flows through the normal path (these rows carry
+        // no attributes, so the field gates drop them to an empty page).
+        $rows = 1000;
+        $body = '{"data":[' . str_repeat('[1,1],', $rows - 1) . '[1,1]]}';
+
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $history = [];
+        $this->installFakeTransport($provider, [
+            self::response(200, $body),
+        ], $history);
+
+        $provider->onEnable($this->stubContainer());
+
+        $this->assertSame([], $provider->searchByImdbIdRaw('tt1234567'));
+    }
+
     public function test_content_fetch_declares_identity_accept_encoding(): void
     {
         $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
