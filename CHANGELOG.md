@@ -15,6 +15,15 @@ from git tags, reading `plugin.json` at the tag.
 > existed at all: the manifest jumped `0.2.0` → `0.3.1` directly. From here
 > on a real release cut adds a new `## [x.y.z]` section atop this history.
 
+> **Finding-ID legend.** `phlix-opensubtitles-NNN`, `phlix-plugin-opensubtitles-NNN` and a bare `finding NNN` all cite rows of this repo's review findings register (same numbering, older prefixes).
+> `S-opensub-NN` cites a step of the review→code queue, not a finding.
+
+> **Errata (2026-12-23).** The first `[Unreleased]` bullet calls the 30 s
+> value a "wait-timeout"; that is imprecise. The canonical clock pair is a
+> 30 s request timeout (`HTTP_TIMEOUT_SEC`, the client's own timeout) / a
+> 31 s cooperative-wait bound (timeout + 1 s slack). The bullet is kept
+> verbatim per the verbatim-history law; this addendum is the correction.
+
 ## [Unreleased]
 
 - Wire-transport arms pinned on the real transport: the 30s wait-timeout and the in-stream response byte-cap are now exercised by unit tests, driven through a new `requestWaitBoundOverride` seam that bounds the cooperative wait without burning the production 31-second deadline in the suite (phlix-opensubtitles-013)

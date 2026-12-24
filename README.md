@@ -50,25 +50,34 @@ the Phlix admin UI:
      permanent property: re-run the probe against the server repo
      rather than trusting this sentence.
 
-4. A raw `plugin.json` URL does **not** work with this plugin, by host
-   design: the installer treats a `.json` URL as a *stub manifest* that
-   must carry a top-level `source` field pointing at the real archive,
-   and this plugin's manifest has none — such installs fail with
-   `Stub plugin.json must contain a "source" field pointing at a tarball
-   or zip.`
-5. Default-deny supply-chain gate: a remote source that is not pinned in
-   the curated catalog is refused with
-   `Refusing to install unverified plugin source …: the catalog entry
-   has no pinned artifact sha256 …` The operator escape is
-   `PHLIX_PLUGINS_ALLOW_UNVERIFIED=1` in the server environment; it logs
-   a warning and is meant as a temporary override — catalog-pinned
-   installs and local `file://` sources never need it.
-6. **Enable the plugin.** Installing only persists the plugin row; it
+4. **Enable the plugin.** Installing only persists the plugin row; it
    lands **disabled**. Flip its toggle on the Plugins page (or send
    `POST /api/v1/admin/plugins/{name}/enable`). Until it is enabled the
    provider is never wired into the subtitle registry and every call
    throws `OpenSubtitles provider is not enabled` (see Known errors).
-7. Configure your OpenSubtitles API key in the plugin settings.
+5. Configure your OpenSubtitles **API key** in the plugin settings — the
+   credential your OpenSubtitles.com consumer (API application) issues;
+   on the wire it rides API-origin requests verbatim as the `Api-Key`
+   HTTP header.
+
+### Install failure modes
+
+Two install-side refusals are properties of the host installer, not
+actions to perform:
+
+- A raw `plugin.json` URL does **not** work with this plugin, by host
+  design: the installer treats a `.json` URL as a *stub manifest* that
+  must carry a top-level `source` field pointing at the real archive,
+  and this plugin's manifest has none — such installs fail with
+  `Stub plugin.json must contain a "source" field pointing at a tarball
+  or zip.`
+- Default-deny supply-chain gate: a remote source that is not pinned in
+  the curated catalog is refused with
+  `Refusing to install unverified plugin source …: the catalog entry
+  has no pinned artifact sha256 …` The operator escape is
+  `PHLIX_PLUGINS_ALLOW_UNVERIFIED=1` in the server environment; it logs
+  a warning and is meant as a temporary override — catalog-pinned
+  installs and local `file://` sources never need it.
 
 ## Host runtime requirement
 
@@ -82,8 +91,9 @@ the server's curated Swoole hook set).
 
 On a host without that runtime the naps never yield, the vendored
 `workerman/http-client` callbacks can never be delivered, and **every
-provider call stalls its full ~31-second deadline and then times out** —
-the plugin cannot degrade gracefully on a non-hooked runtime. The plugin
+provider call stalls its full 31-second cooperative-wait bound and then
+times out** — the plugin cannot degrade gracefully on a non-hooked
+runtime. The plugin
 detects the stall instead of hiding it: when a wait loop runs its entire
 deadline without the awaited response settling, it writes one loud
 `error_log` fault report per process naming the finding
@@ -91,9 +101,13 @@ deadline without the awaited response settling, it writes one loud
 sees the line: there the client's own request timeout fires the error
 callback well before the local deadline, so every wait ends settled.
 
-The ~31-second figure is a **per-dial** bound, not a per-call one. One
+The clock pair is a **30 s request timeout / 31 s cooperative-wait bound
+(timeout + 1 s slack)**: `HTTP_TIMEOUT_SEC` is the client's own request
+timeout, and the plugin's cooperative wait arms one second longer, at
+`HTTP_TIMEOUT_SEC + 1`. The 31 s figure is a **per-dial** bound, not a
+per-call one. One
 business call can stack several sequential arms, each bounded at
-`HTTP_TIMEOUT_SEC + 1` (31 s): a cold authenticated download composes at
+31 s: a cold authenticated download composes at
 most 5 arms — one login arm (the `POST /login` dial, or a bounded wait
 for an in-flight one, never both), the step-1 `POST /download`, a
 token-refresh login, the 401 retry, and the step-2 link fetch — for a
@@ -105,8 +119,8 @@ yields normally, so these are budget ceilings an orchestrator should
 plan around, not stalls. On a non-hooked runtime one more wait sits
 *outside* the advertised bound: the vendor resolves DNS synchronously
 inside `stream_socket_client` before the plugin's cooperative wait
-arms, so a hung resolver can stall the worker past the ~31-second
-figure.
+arms, so a hung resolver can stall the worker past the 31-second
+cooperative-wait bound.
 
 `composer.json` deliberately does **not** declare `ext-swoole`: the host
 owns the runtime choice, and a platform requirement would move the
@@ -143,7 +157,7 @@ account `username`/`password` as well is optional but raises your download quota
 logs — it is not at-rest encryption. The host persists plugin settings
 as plaintext JSON in its `plugin_settings` table, so read access to the
 server database — or its backups — recovers the stored values. Treat the
-database as secret material and rotate the OpenSubtitles consumer key if
+database as secret material and rotate the OpenSubtitles API key if
 it is ever exposed.
 
 ## How it works
@@ -167,7 +181,7 @@ The plugin implements the `Phlix\Shared\Plugin\LifecycleInterface`, `Phlix\Share
    success clears the ladder. Without username/password the plugin runs
    anonymously on the
    `api_key` alone — lower download limits, full search. The REST v1 API has
-   **no user-agent registration endpoint**; see "User-Agent & OpenSubtitles
+   **no user-agent registration endpoint**; see "User agent & OpenSubtitles
    ToS" below for what actually satisfies the terms.
 2. **Search** — queries subtitles by IMDb ID, filename, or `moviehash`. Each
    query returns the API **first page only** — result counts reflect that page,
@@ -184,14 +198,14 @@ The plugin implements the `Phlix\Shared\Plugin\LifecycleInterface`, `Phlix\Share
 3. **Download — two steps** — `POST /download` with the file id consumes ONE
    quota unit and returns a temporary HTTPS link plus quota accounting; the
    plugin then fetches that link with a plain, **credential-free HTTPS GET**
-   (the consumer key and session token never leave the API origin, and
+   (the API key and session token never leave the API origin, and
    non-HTTPS links are refused). The step-1 body carries the configured
    `format` as `sub_format` — always one of `srt`, `ass`, or `vtt` (unknown
    settings fall back to `srt`) — so the provider performs any conversion
    server-side. Because step 1 meters the quota per call, a
-   file's link is requested at most once per intentional download — never loop
-   `download()` speculatively, and treat the quota exception below as "stop
-   for this window". The same law covers **step-2 failures**: if the fetch of
+   file's link is requested at most once per intentional download: callers
+   must not loop `download()` speculatively, and the quota exception below
+   means "stop for this window". The same law covers **step-2 failures**: if the fetch of
    a freshly paid link fails (transport error or non-2xx answer), the unit is
    already spent, so the plugin latches the burned file id with its paid link
    for a short grace (5 minutes) — an immediate retry of the same file
@@ -257,7 +271,7 @@ what they mean (the literal message each exception carries):
 
 - ``OpenSubtitles provider is not enabled`` — the plugin is installed
   but still disabled: installing only persists the plugin row (Install
-  step 6). Enable it before the subtitle pipeline can use it.
+  step 4). Enable it before the subtitle pipeline can use it.
 - ``OpenSubtitles provider is not configured: the required `api_key`
   setting is empty; refusing an uncredentialed request`` — raised by
   every business call while `api_key` is empty. The manifest's
@@ -280,7 +294,9 @@ what they mean (the literal message each exception carries):
   ``Downloaded subtitle content carries NUL/ESC control bytes``,
   ``Downloaded subtitle content carries directional formatting controls``.
 - **Timeout** — ``HTTP request timed out after 30s``: the local
-  cooperative wait gave up. On a metered dial (step-1 `POST /download`)
+  cooperative wait gave up at its 31 s bound (30 s request timeout +
+  1 s slack; the message names the 30 s constant). On a metered dial
+  (step-1 `POST /download`)
   the message gains the suffix ``; the request may have been processed
   upstream`` — the vendor may still have registered the download and
   spent the quota unit, so treat a retry of that shape as at-least-once.
@@ -294,9 +310,9 @@ what they mean (the literal message each exception carries):
 Install-side refusals — `Stub plugin.json must contain a "source" field
 pointing at a tarball or zip.` and `Refusing to install unverified
 plugin source …` — come from the host installer, not this plugin; see
-Install steps 4 and 5.
+Install failure modes.
 
-## User-Agent & OpenSubtitles ToS
+## User agent & OpenSubtitles ToS
 
 Every request this plugin makes — API origin and download-link hosts alike —
 carries the descriptive, contact-bearing `User-Agent` that OpenSubtitles'
@@ -310,7 +326,7 @@ The version comes from `plugin.json`; the contact route is the
 `USER_AGENT_CONTACT_URL` constant in the provider. The REST v1 API performs
 no user-agent registration handshake — the header itself IS the disclosure,
 and it is the vendor's path back to the maintainer. Non-descriptive or
-contact-less agents get the consumer key rate-limited or banned, and a ban
+contact-less agents get the API key rate-limited or banned, and a ban
 lands on every Phlix instance sharing the build. **Forks and derivatives MUST
 replace the product name and `USER_AGENT_CONTACT_URL` with their own identity
 and contact route before publishing.**
