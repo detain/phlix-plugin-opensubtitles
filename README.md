@@ -97,7 +97,7 @@ business call can stack several sequential arms, each bounded at
 most 5 arms — one login arm (the `POST /login` dial, or a bounded wait
 for an in-flight one, never both), the step-1 `POST /download`, a
 token-refresh login, the 401 retry, and the step-2 link fetch — for a
-worst-case end-to-end latency of roughly **156 s** (5 × 31 s); a cold
+worst-case end-to-end latency of roughly **155 s** (5 × 31 s); a cold
 search composes at most 4 arms — the same login arm, the search `GET`,
 a token-refresh login and its 401 retry — for a worst case of roughly
 **124 s** (4 × 31 s). On a hooked runtime every arm
