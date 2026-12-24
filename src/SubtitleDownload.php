@@ -42,7 +42,7 @@ final class SubtitleDownload
      * @param string|null      $resetTimeUtc       ISO-8601 UTC quota reset timestamp (API field
      *        `reset_time_utc`), or null if the provider didn't report it.
      *
-     * @since 0.3.0 Added the quota-accounting parameters ($requestsUsed onward). All are
+     * @since 0.3.1 Added the quota-accounting parameters ($requestsUsed onward). All are
      *        optional and default to null so existing call sites remain source-compatible.
      */
     public function __construct(

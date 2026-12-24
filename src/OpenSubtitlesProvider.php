@@ -184,7 +184,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * {@see DEFAULT_LANGUAGE} at the configuration boundaries; see
      * {@see applyLanguageSetting()} (finding phlix-opensubtitles-020).
      *
-     * @since 0.6.0
+     * @since 0.7.0
      */
     private const LANGUAGE_SETTING_PATTERN = '/^[A-Za-z0-9_,\-]{1,64}$/';
 
@@ -235,7 +235,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * spare; past it the least-recently-used idle host is evicted
      * ({@see httpClientFor()}).
      *
-     * @since 0.6.0
+     * @since 0.7.0
      */
     private const MAX_HTTP_CLIENT_HOSTS = 8;
 
@@ -365,7 +365,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * dialed. The cap mirrors {@see MAX_SESSION_TOKEN_LEN}: the same absurd-
      * payload belt on the other response-supplied string this plugin dials.
      *
-     * @since 0.6.0
+     * @since 0.7.0
      */
     private const MAX_DOWNLOAD_LINK_BYTES = 2048;
 
@@ -378,7 +378,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * NAMED under this budget, so the raw value can never pad a failure
      * surface to its own length however it got there (finding 013).
      *
-     * @since 0.6.0
+     * @since 0.7.0
      */
     private const URL_EXCERPT_BYTES = 256;
 
@@ -395,7 +395,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * {@see intOrNull()} refuses to saturate one: the digits never reach the
      * wire, and they are never truncated into a fetchable prefix (finding 027).
      *
-     * @since 0.6.0
+     * @since 0.7.0
      */
     private const MAX_IMDB_ID_DIGITS = 13;
 
@@ -1647,7 +1647,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *     files: list<array{file_id: int, file_name: ?string, cd_number: int}>
      * }>, 1: bool} the results plus whether the hash leg produced them
      *
-     * @since 0.6.0
+     * @since 0.7.0
      */
     private static function hashThenFilenameSearch(string $path, callable $byHash, callable $byFilename): array
     {
@@ -3334,7 +3334,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * re-resolve differently than the client's own dial anyway (DNS
      * rebinding), so the honest boundary here is the name itself.
      *
-     * @since 0.6.0
+     * @since 0.7.0
      */
     private static function isTrustedDownloadLink(string $url): bool
     {
@@ -4061,7 +4061,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *     (finding 013): a response-supplied URL must never pad a failure
      *     surface to its own length or forge log lines through it.
      *
-     * @since 0.6.0
+     * @since 0.7.0
      */
     private static function requestHost(string $url): string
     {
@@ -4133,7 +4133,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *
      * @return bool False when every cached host is in flight (nothing evicted).
      *
-     * @since 0.6.0
+     * @since 0.7.0
      */
     private function evictLeastRecentlyUsedHttpClient(): bool
     {
@@ -4193,7 +4193,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *
      * @return int Number of idle sockets closed.
      *
-     * @since 0.6.0
+     * @since 0.7.0
      */
     private static function closeHttpClient(Client $client): int
     {
@@ -4415,7 +4415,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *
      * @return non-empty-string|null Lowercase extension without the leading dot, or null.
      *
-     * @since 0.3.0
+     * @since 0.3.1
      */
     private static function formatFromFilename(?string $filename): ?string
     {
@@ -4483,7 +4483,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *                                optional `tt` prefix, or a digit run
      *                                longer than {@see MAX_IMDB_ID_DIGITS}.
      *
-     * @since 0.6.0
+     * @since 0.7.0
      */
     private static function canonicalImdbId(string $imdbId): string
     {
@@ -4524,7 +4524,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *         for every input: bounding changes how much of the value is
      *         read, never what is surfaced.
      *
-     * @since 0.6.0
+     * @since 0.7.0
      */
     private static function safeMessageExcerpt(string $value, int $maxLength = 64): string
     {
@@ -4656,7 +4656,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *         paired with the byte size that SAME `fstat()` reported — false
      *         only when there was no regular file to stat at all.
      *
-     * @since 0.6.0
+     * @since 0.7.0
      */
     private static function computeMovieHashAndSize(string $filePath): array
     {
@@ -4936,7 +4936,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *
      * @phpstan-assert-if-false non-empty-string $name
      *
-     * @since 0.6.0
+     * @since 0.7.0
      */
     private static function isDegenerateFilename(string $name): bool
     {
@@ -5133,7 +5133,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *
      * @return int|null
      *
-     * @since 0.6.0
+     * @since 0.7.0
      */
     private static function intOrNull(mixed $value): ?int
     {
