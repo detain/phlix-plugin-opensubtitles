@@ -414,6 +414,18 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     private const MAX_LATCH_WINDOW_SEC = 86_400;
 
     /**
+     * Short grace window on a BURNED step-1 unit whose step-2 fetch failed
+     * ({@see $spentStep}, finding opensubtitles-018): for this many seconds
+     * a retry of the same file id re-GETs the already-paid link instead of
+     * re-POSTing step 1 — the second POST would silently bill a second
+     * quota unit for one download. Past the grace the link, a temporary
+     * URL by the API's own contract, is no longer worth a free re-GET and
+     * the next attempt honestly re-dials step 1. Deliberately far below
+     * {@see MAX_LATCH_WINDOW_SEC}: this is a retry grace, not a deferral.
+     */
+    private const SPENT_STEP_RETRY_TTL_SEC = 300;
+
+    /**
      * Nanoseconds per second, the scale factor between the window lengths the
      * API advertises (seconds) and the monotonic instants the latch and wait
      * deadlines are held in ({@see hrtime()}, {@see monotonicNs()}).
@@ -756,6 +768,25 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     private ?string $quotaResetTimeUtc = null;
 
     /**
+     * A step-1 download unit that was SPENT but never delivered: the burned
+     * file id, its paid link, the step-1 response data, the prepared DTO
+     * filename and a monotonic deadline {@see SPENT_STEP_RETRY_TTL_SEC}
+     * after arming (finding opensubtitles-018).
+     *
+     * When the step-2 fetch of a freshly paid link fails (a transport error
+     * or a non-2xx answer), the quota unit is already consumed — re-posting
+     * step 1 would silently bill a second unit for one download. The retry
+     * instead re-GETs this link for free. Consumed on the first matching
+     * retry (one grace per burn, so a second failure honestly re-dials),
+     * ignored for a different file id, dropped once expired, and cleared by
+     * {@see resetTransientState()} like every other per-session hold. One
+     * slot: a newer burn replaces an older unconsumed one.
+     *
+     * @var array{fileId: int, link: string, data: array<string, mixed>, fileName: string, deadlineNs: int}|null
+     */
+    private ?array $spentStep = null;
+
+    /**
      * Logger instance.
      */
     private LoggerInterface $logger;
@@ -949,6 +980,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         $this->quotaMessage = null;
         $this->quotaResetTime = null;
         $this->quotaResetTimeUtc = null;
+        $this->spentStep = null;
     }
 
     /**
@@ -2322,6 +2354,12 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      *    consumer credentials — the API origin is the only host that ever
      *    sees the `Api-Key` or the session token.
      *
+     * A step-2 fetch failure (transport error or non-2xx answer) leaves the
+     * step-1 unit already spent: the burned file id and its paid link latch
+     * briefly ({@see $spentStep}, finding opensubtitles-018), so an immediate
+     * retry of the SAME file re-GETs the link without re-posting step 1 —
+     * never a second billing for one download.
+     *
      * Quota exhaustion is surfaced distinctly as
      * {@see OpenSubtitlesQuotaExceededException} — either from a 4xx `message`
      * body ({@see mapDownloadLinkFailure()}) or from a 200 response reporting
@@ -2357,6 +2395,18 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         // Local fail-fast BEFORE any dial (login included): storming a window
         // the API already declared dead only deepens the hole.
         $this->guardDownloadNotDeferred();
+
+        // Finding opensubtitles-018: a failed step-2 fetch leaves the step-1
+        // unit spent. Within the short grace, a retry of the SAME file id
+        // re-GETs the already-paid link — zero step-1 POSTs, zero login (the
+        // link fetch is credential-free) — instead of silently re-billing.
+        // takeSpentStep() consumes the latch, so this leg is the grace's one
+        // use: a second failure surfaces and the next attempt honestly
+        // re-dials step 1.
+        $spent = $this->takeSpentStep($fileId);
+        if ($spent !== null) {
+            return $this->fetchStep2Content($fileId, $spent['link'], $spent['data'], $spent['fileName'], false);
+        }
 
         // The format property is a parse-boundary invariant (whitelisted,
         // non-empty — see normalizeFormat()), so sub_format is always sent;
@@ -2554,6 +2604,38 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             );
         }
 
+        return $this->fetchStep2Content($fileId, $link, $data, $fileName);
+    }
+
+    /**
+     * Fetch the step-2 content of an admitted download link and build the DTO.
+     *
+     * Shared by the fresh path (the link of the step-1 response just parsed)
+     * and the grace retry ({@see $spentStep}). On a fresh path a failure
+     * latches the burned unit for one free re-GET; on the grace leg
+     * ($armGrace false) it does not — one free re-GET per burn, never an
+     * endless link-only loop that refreshes its own expiry (finding
+     * opensubtitles-018).
+     *
+     * @param int                  $fileId    The download's file id.
+     * @param string               $link      The admitted (gated) step-2 link.
+     * @param array<string, mixed> $data      Decoded step-1 response body.
+     * @param string               $fileName  Prepared DTO filename.
+     * @param bool                 $armGrace  Whether a failure may latch the
+     *                                        burned unit (false on the grace
+     *                                        leg itself).
+     *
+     * @return SubtitleDownload
+     *
+     * @throws OpenSubtitlesException When the content fetch fails.
+     */
+    private function fetchStep2Content(
+        int $fileId,
+        string $link,
+        array $data,
+        string $fileName,
+        bool $armGrace = true,
+    ): SubtitleDownload {
         try {
             // Make the wire contract explicit: this plugin does not decode
             // Content-Encoding, and download() only asserts UTF-8 for bytes
@@ -2561,6 +2643,10 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             // compression nor (by failing validation) mislabeled payloads.
             $contentResponse = $this->httpRequest('GET', $link, ['Accept-Encoding' => 'identity']);
         } catch (OpenSubtitlesException $e) {
+            if ($armGrace) {
+                $this->rememberSpentStep($fileId, $link, $data, $fileName);
+            }
+
             $this->logger->error('OpenSubtitles download failed: ' . $e->getMessage());
 
             throw new OpenSubtitlesException('OpenSubtitles download failed: ' . $e->getMessage(), 0, $e);
@@ -2573,6 +2659,10 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         $this->rememberRateWindow($contentResponse);
 
         if ($contentResponse['status'] < 200 || $contentResponse['status'] >= 300) {
+            if ($armGrace) {
+                $this->rememberSpentStep($fileId, $link, $data, $fileName);
+            }
+
             $this->logger->error('OpenSubtitles download failed: HTTP ' . $contentResponse['status']);
 
             throw new OpenSubtitlesException('OpenSubtitles download failed: HTTP ' . $contentResponse['status']);
@@ -2587,11 +2677,73 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             // here reports `requests: "12"` as null while the DTO shows
             // remaining=12, so the pair cannot be reconciled by the caller.
             requestsUsed: self::intOrNull($data['requests'] ?? null),
-            downloadsRemaining: $remaining,
+            downloadsRemaining: self::intOrNull($data['remaining'] ?? null),
             quotaMessage: self::apiFieldExcerpt($data['message'] ?? null, self::API_MESSAGE_EXCERPT_BYTES),
             resetTime: self::apiFieldExcerpt($data['reset_time'] ?? null),
             resetTimeUtc: self::apiFieldExcerpt($data['reset_time_utc'] ?? null),
         );
+    }
+
+    /**
+     * Latch a burned-but-undelivered step-1 unit so the caller's next attempt
+     * of the same file re-GETs the paid link instead of re-posting step 1
+     * (finding opensubtitles-018). The refusal is disclosed, not silent: the
+     * warning names the spent unit and the free re-GET window.
+     *
+     * @param int                  $fileId   The burned file id (>0 by entry gate).
+     * @param string               $link     The admitted step-2 link.
+     * @param array<string, mixed> $data     Decoded step-1 response body.
+     * @param string               $fileName Prepared DTO filename.
+     *
+     * @return void
+     */
+    private function rememberSpentStep(int $fileId, string $link, array $data, string $fileName): void
+    {
+        $this->spentStep = [
+            'fileId' => $fileId,
+            'link' => $link,
+            'data' => $data,
+            'fileName' => $fileName,
+            'deadlineNs' => self::monotonicNs()
+                + self::SPENT_STEP_RETRY_TTL_SEC * self::NANOSECONDS_PER_SECOND,
+        ];
+
+        $this->logger->warning(
+            'OpenSubtitles download failed after step 1 was metered: the quota unit for file '
+                . $fileId . ' is spent; a retry within ' . self::SPENT_STEP_RETRY_TTL_SEC
+                . 's re-fetches the paid link without a second POST',
+        );
+    }
+
+    /**
+     * Take the latched burned unit for a retry of $fileId, if one is held and
+     * fresh. Consumes the latch (one grace per burn); an expired hold is
+     * dropped, and a hold for a DIFFERENT file id is left alone — its unit
+     * may still be rescued by that file's own retry.
+     *
+     * @return array{fileId: int, link: string, data: array<string, mixed>, fileName: string, deadlineNs: int}|null
+     */
+    private function takeSpentStep(int $fileId): ?array
+    {
+        $spent = $this->spentStep;
+
+        if ($spent === null) {
+            return null;
+        }
+
+        if (self::monotonicNs() >= $spent['deadlineNs']) {
+            $this->spentStep = null;
+
+            return null;
+        }
+
+        if ($spent['fileId'] !== $fileId) {
+            return null;
+        }
+
+        $this->spentStep = null;
+
+        return $spent;
     }
 
     /**

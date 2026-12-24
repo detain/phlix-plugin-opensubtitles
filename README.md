@@ -163,7 +163,14 @@ The plugin implements the `Phlix\Shared\Plugin\LifecycleInterface`, `Phlix\Share
    server-side. Because step 1 meters the quota per call, a
    file's link is requested at most once per intentional download — never loop
    `download()` speculatively, and treat the quota exception below as "stop
-   for this window".
+   for this window". The same law covers **step-2 failures**: if the fetch of
+   a freshly paid link fails (transport error or non-2xx answer), the unit is
+   already spent, so the plugin latches the burned file id with its paid link
+   for a short grace (5 minutes) — an immediate retry of the same file
+   re-GETs that link without a second step-1 POST. A second failed fetch, a
+   different file id, or the grace lapsing falls back to a fresh step-1 POST,
+   which bills again; retries inside a latched 429/quota window stay refused
+   locally. Speculative looping therefore never silently double-bills.
 
 When the account's download quota is exhausted, the shared-contract entry
 point `download()` throws `Phlix\Shared\Subtitle\Exception\QuotaExceeded` —

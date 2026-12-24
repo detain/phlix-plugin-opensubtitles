@@ -1990,6 +1990,233 @@ final class OpenSubtitlesProviderTest extends TestCase
         $this->assertCount(2, $history, 'step-1 plus the step-2 429; nothing re-dials into the window');
     }
 
+    /**
+     * S-oss-018 (finding opensubtitles-018): a step-2 fetch failure leaves the
+     * step-1 unit SPENT — a blind retry that re-posted step 1 would silently
+     * bill a second quota unit for one download. The burned file id and its
+     * paid link latch briefly, so the retry re-GETs the link with exactly ONE
+     * step-1 POST across the two attempts, and the burn is disclosed on the
+     * logger rather than surfacing silently.
+     */
+    public function test_step_two_failure_retry_re_gets_the_paid_link_without_a_second_post(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $logger = $this->warningRecorder();
+
+        $history = [];
+        $this->installFakeTransport($provider, [
+            // Attempt 1: step 1 pays for the link, step 2 fails.
+            self::response(200, (string) json_encode([
+                'link' => 'https://dl.opensubtitles.org/f.srt',
+                'file_name' => 'movie.srt',
+                'remaining' => 4,
+                'requests' => 1,
+            ])),
+            self::response(500, 'link host exploded'),
+            // Attempt 2: only the step-2 re-GET may dial.
+            self::response(200, "1\n00:00:01,0 --> 00:00:02,0\nhello\n"),
+        ], $history);
+
+        $provider->onEnable($this->containerFor($logger));
+
+        try {
+            $provider->downloadRaw(42);
+            $this->fail('Expected the step-2 500 to surface as a failure.');
+        } catch (OpenSubtitlesException $e) {
+            $this->assertStringContainsString('download failed: HTTP 500', $e->getMessage());
+        }
+
+        $download = $provider->downloadRaw(42);
+
+        $this->assertSame("1\n00:00:01,0 --> 00:00:02,0\nhello\n", $download->content);
+        $this->assertSame('movie.srt', $download->fileName, 'the DTO filename rides the latched step-1 response');
+        $this->assertSame(4, $download->downloadsRemaining, 'the quota fields ride the latched step-1 data');
+
+        $posts = array_values(array_filter(
+            $history,
+            static fn (array $dial): bool => $dial['method'] === 'POST',
+        ));
+        $this->assertCount(1, $posts, 'exactly one step-1 POST across the two attempts');
+        $this->assertCount(3, $history, 'step-1 POST, failed step-2 GET, grace step-2 GET — nothing else');
+        $this->assertSame('https://dl.opensubtitles.org/f.srt', $history[2]['url']);
+        $this->assertSame('identity', $history[2]['headers']['Accept-Encoding']);
+
+        $disclosures = array_values(array_filter(
+            $logger->warnings,
+            static fn (string $warning): bool => str_contains($warning, 'quota unit for file 42 is spent'),
+        ));
+        $this->assertCount(1, $disclosures, 'the burn is disclosed, never silent');
+    }
+
+    /**
+     * S-oss-018: the free re-GET is ONE grace per burn — a retry whose fetch
+     * fails too must not loop on the paid link forever; the next attempt
+     * honestly re-dials step 1 (which bills again — the caller's informed
+     * choice, not a silent double-bill).
+     */
+    public function test_spent_step_grace_is_consumed_by_its_one_retry(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+
+        $history = [];
+        $this->installFakeTransport($provider, [
+            self::response(200, (string) json_encode(['link' => 'https://dl.opensubtitles.org/f.srt', 'remaining' => 4])),
+            self::response(500, 'boom'),           // attempt 1, step 2
+            self::response(502, 'still boom'),     // attempt 2, grace re-GET
+            self::response(200, (string) json_encode(['link' => 'https://dl.opensubtitles.org/f.srt', 'remaining' => 3])),
+            self::response(200, 'subtitle body'),  // attempt 3, fresh step 1 + step 2
+        ], $history);
+
+        $provider->onEnable($this->stubContainer());
+
+        foreach ([1, 2] as $attempt) {
+            try {
+                $provider->downloadRaw(42);
+                $this->fail("Expected attempt {$attempt} to fail at step 2.");
+            } catch (OpenSubtitlesException $e) {
+                $this->assertStringContainsString('download failed: HTTP', $e->getMessage());
+            }
+        }
+
+        $download = $provider->downloadRaw(42);
+        $this->assertSame('subtitle body', $download->content);
+
+        $posts = array_values(array_filter(
+            $history,
+            static fn (array $dial): bool => $dial['method'] === 'POST',
+        ));
+        $this->assertCount(2, $posts, 'the grace leg never re-arms: attempts 1 and 3 each post once');
+        $this->assertCount(5, $history, 'POST, GET, GET, POST, GET');
+    }
+
+    /**
+     * S-oss-018: the latch is keyed by file id. An interleaved download of a
+     * DIFFERENT file neither consumes nor overwrites (no new burn happens on
+     * its success path) the burned unit — the original file's retry still
+     * gets its free re-GET.
+     */
+    public function test_spent_step_grace_is_keyed_by_file_id(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+
+        $history = [];
+        $this->installFakeTransport($provider, [
+            self::response(200, (string) json_encode(['link' => 'https://dl.opensubtitles.org/a.srt', 'remaining' => 4])),
+            self::response(500, 'boom'),                        // file 42, step 2 fails
+            self::response(200, (string) json_encode(['link' => 'https://dl.opensubtitles.org/b.srt', 'remaining' => 3])),
+            self::response(200, 'file 43 body'),                // file 43 succeeds
+            self::response(200, 'file 42 body'),                // file 42 retries via grace
+        ], $history);
+
+        $provider->onEnable($this->stubContainer());
+
+        try {
+            $provider->downloadRaw(42);
+            $this->fail('Expected the step-2 500 to surface as a failure.');
+        } catch (OpenSubtitlesException $e) {
+            $this->assertStringContainsString('download failed: HTTP 500', $e->getMessage());
+        }
+
+        $other = $provider->downloadRaw(43);
+        $this->assertSame('file 43 body', $other->content);
+
+        $retry = $provider->downloadRaw(42);
+        $this->assertSame('file 42 body', $retry->content, 'the interleaved success left the 42 grace intact');
+
+        $this->assertSame('https://dl.opensubtitles.org/a.srt', $history[4]['url']);
+        $posts = array_values(array_filter(
+            $history,
+            static fn (array $dial): bool => $dial['method'] === 'POST',
+        ));
+        $this->assertCount(2, $posts, '42 posted once, 43 posted once, the 42 retry posted zero');
+    }
+
+    /**
+     * S-oss-018: the grace is short by design — a temporary link past its
+     * expiry is no longer worth a free re-GET, and the next attempt re-dials
+     * step 1 for an honest answer.
+     */
+    public function test_spent_step_grace_lapses_after_its_expiry(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+
+        $history = [];
+        $this->installFakeTransport($provider, [
+            self::response(200, (string) json_encode(['link' => 'https://dl.opensubtitles.org/f.srt', 'remaining' => 4])),
+            self::response(500, 'boom'),           // attempt 1, step 2
+            self::response(200, (string) json_encode(['link' => 'https://dl.opensubtitles.org/f.srt', 'remaining' => 3])),
+            self::response(200, 'subtitle body'),  // attempt 2 after the lapse
+        ], $history);
+
+        $provider->onEnable($this->stubContainer());
+
+        try {
+            $provider->downloadRaw(42);
+            $this->fail('Expected the step-2 500 to surface as a failure.');
+        } catch (OpenSubtitlesException $e) {
+            $this->assertStringContainsString('download failed: HTTP 500', $e->getMessage());
+        }
+
+        $property = new \ReflectionProperty(OpenSubtitlesProvider::class, 'spentStep');
+        $property->setAccessible(true);
+        $spent = $property->getValue($provider);
+        $this->assertIsArray($spent, 'the failed step-2 leg latched the burned unit');
+        $spent['deadlineNs'] = 1; // a grace that already lapsed
+        $property->setValue($provider, $spent);
+
+        $download = $provider->downloadRaw(42);
+        $this->assertSame('subtitle body', $download->content);
+
+        $posts = array_values(array_filter(
+            $history,
+            static fn (array $dial): bool => $dial['method'] === 'POST',
+        ));
+        $this->assertCount(2, $posts, 'past the grace the retry honestly re-dials step 1');
+    }
+
+    /**
+     * S-oss-018: the burned unit is per-session transient state — nothing may
+     * survive an enable-cycle boundary (configure/onEnable/onDisable all run
+     * resetTransientState()), so a post-cycle retry re-dials step 1.
+     */
+    public function test_spent_step_grace_does_not_survive_an_enable_cycle(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+
+        $history = [];
+        $this->installFakeTransport($provider, [
+            self::response(200, (string) json_encode(['link' => 'https://dl.opensubtitles.org/f.srt', 'remaining' => 4])),
+            self::response(500, 'boom'),           // attempt 1, step 2
+            self::response(200, (string) json_encode(['link' => 'https://dl.opensubtitles.org/f.srt', 'remaining' => 3])),
+            self::response(200, 'subtitle body'),  // attempt 2 after the cycle
+        ], $history);
+
+        $provider->onEnable($this->stubContainer());
+
+        try {
+            $provider->downloadRaw(42);
+            $this->fail('Expected the step-2 500 to surface as a failure.');
+        } catch (OpenSubtitlesException $e) {
+            $this->assertStringContainsString('download failed: HTTP 500', $e->getMessage());
+        }
+
+        $provider->onDisable();
+        $provider->onEnable($this->stubContainer());
+
+        $download = $provider->downloadRaw(42);
+        $this->assertSame('subtitle body', $download->content);
+
+        $property = new \ReflectionProperty(OpenSubtitlesProvider::class, 'spentStep');
+        $property->setAccessible(true);
+        $this->assertNull($property->getValue($provider), 'the cycle cleared the latch');
+
+        $posts = array_values(array_filter(
+            $history,
+            static fn (array $dial): bool => $dial['method'] === 'POST',
+        ));
+        $this->assertCount(2, $posts, 'after the cycle the retry re-dials step 1');
+    }
+
     public function test_search_429_http_date_retry_after_defers_the_next_search(): void
     {
         $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
