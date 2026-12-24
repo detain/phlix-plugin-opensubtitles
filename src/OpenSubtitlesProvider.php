@@ -3054,7 +3054,19 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         ?string $body = null,
         bool $metered = false,
     ): array {
-        if (!str_starts_with($url, 'http://') && !str_starts_with($url, 'https://')) {
+        // Wire-posture choke point (finding opensubtitles-035): a plain-http
+        // absolute URL is refused HERE, not only behind the download-link
+        // admission gate in downloadRaw() — no request this provider builds
+        // may travel in the clear, whatever path constructed it. The declared
+        // exceptions: relative paths still ride API_BASE (https), and https
+        // absolutes are still dialed unchanged.
+        if (str_starts_with($url, 'http://')) {
+            throw new OpenSubtitlesException(
+                'OpenSubtitles transport refuses a plain-http URL; no in-the-clear request is dialed',
+            );
+        }
+
+        if (!str_starts_with($url, 'https://')) {
             $url = self::API_BASE . ltrim($url, '/');
         }
 
@@ -3487,6 +3499,13 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
             'Api-Key' => $this->apiKey,
             'User-Agent' => self::userAgent(),
             'Accept' => 'application/json',
+            // Finding opensubtitles-026: this plugin decodes no
+            // Content-Encoding anywhere — the step-2 download leg already
+            // pins `identity` at its call site, and an API envelope that
+            // arrived gzipped would reach json_decode as opaque bytes and
+            // fail as a confusing "not a valid JSON envelope". Ask for the
+            // wire form we can read, symmetrically on both legs.
+            'Accept-Encoding' => 'identity',
         ];
     }
 
@@ -4132,8 +4151,14 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
                 // Fail loud, never degrade: falling back to the system store
                 // behind an operator-named anchor would either fail confusingly
                 // later or, worse, succeed against a different trust root.
+                // Finding opensubtitles-032: the env value is
+                // operator-supplied bytes about to be interpolated into a
+                // failure surface that reaches the log — it rides
+                // safeMessageExcerpt() so control bytes can never forge a
+                // second line and a megabyte-long path cannot pad the
+                // message past its budget.
                 throw new OpenSubtitlesException(
-                    self::CA_BUNDLE_ENV . ' is set to "' . $caBundle
+                    self::CA_BUNDLE_ENV . ' is set to "' . self::safeMessageExcerpt($caBundle)
                     . '" but no readable file exists there — refusing to build an HTTP client'
                     . ' rather than falling back to the system trust store.',
                 );

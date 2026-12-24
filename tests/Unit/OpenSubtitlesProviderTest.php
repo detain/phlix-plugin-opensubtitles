@@ -3474,6 +3474,83 @@ final class OpenSubtitlesProviderTest extends TestCase
         $this->assertCount(1, $history);
     }
 
+    /**
+     * phlix-opensubtitles-026 (API half): `Accept-Encoding: identity` rides
+     * EVERY API-origin request, symmetric with the step-2 download leg
+     * (pinned at the link headers above and in the download-flow tests).
+     * The plugin decodes no Content-Encoding, so a gzipped envelope would
+     * reach json_decode as opaque bytes and fail as a confusing "not a
+     * valid JSON envelope" — the wire must be asked for the form we read.
+     */
+    public function test_api_origin_requests_pin_accept_encoding_identity(): void
+    {
+        $provider = new OpenSubtitlesProvider();
+        $provider->configure(['api_key' => self::TEST_API_KEY]);
+
+        $history = [];
+        $this->installFakeTransport($provider, [self::response(200, '{"data":[]}')], $history);
+        $provider->onEnable($this->stubContainer());
+        $provider->searchByHashRaw('8e245d9679d31e12', 12909756);
+
+        $this->assertCount(1, $history);
+        $this->assertSame(self::TEST_API_KEY, $history[0]['headers']['Api-Key'], 'the pin rides the real API leg');
+        $this->assertSame(
+            'identity',
+            $history[0]['headers']['Accept-Encoding'],
+            'API calls must demand the uncompressed wire form this plugin can decode',
+        );
+    }
+
+    /**
+     * phlix-opensubtitles-035: the plain-http refusal lives at the transport
+     * choke point itself (httpRequest), not only behind the download-link
+     * admission gate — a caller-side check guards one road, the choke point
+     * guards every road. The declared exceptions are pinned too: a relative
+     * path still rides API_BASE (https) and an https absolute URL is still
+     * dialed unchanged, so the refusal removes the clear-text scheme and
+     * nothing else.
+     */
+    public function test_http_refuses_absolute_plain_http_url_at_the_choke_point(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+
+        $history = [];
+        $this->installFakeTransport($provider, [
+            self::response(200, '{"data":[]}'),
+            self::response(200, 'subtitle body'),
+        ], $history);
+        $provider->onEnable($this->stubContainer());
+
+        $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'httpRequest');
+        $method->setAccessible(true);
+
+        $thrown = null;
+        try {
+            $method->invoke($provider, 'GET', 'http://api.opensubtitles.com/api/v1/subtitles', []);
+        } catch (OpenSubtitlesException $e) {
+            $thrown = $e;
+        }
+
+        $this->assertNotNull($thrown, 'a plain-http absolute URL must die at the transport, not reach the wire');
+        $this->assertStringContainsString('plain-http', $thrown->getMessage(), 'the refusal names the scheme it rejects');
+        // count(), not assertSame([], ...): pinning the shape to array{}
+        // here would blind the static analyzer to the by-ref transport
+        // appends that the two exception arms below rely on.
+        $this->assertSame(0, count($history), 'the choke-point refusal must not consume the wire');
+
+        // Declared exception 1: a relative path is not an http:// URL — it
+        // rides the https API_BASE exactly as before.
+        $method->invoke($provider, 'GET', 'subtitles?imdb_id=tt1234567', []);
+        $this->assertCount(1, $history);
+        $this->assertStringStartsWith('https://api.opensubtitles.com/api/v1/', $history[0]['url']);
+
+        // Declared exception 2: an https absolute URL is dialed unchanged.
+        $link = 'https://dl.opensubtitles.org/download/src/upload/9.srt';
+        $method->invoke($provider, 'GET', $link, ['Accept-Encoding' => 'identity']);
+        $this->assertCount(2, $history);
+        $this->assertSame($link, $history[1]['url'], 'the https arm passes through untouched');
+    }
+
     // ---------------------------------------------------------------------
     // Strict TLS verification (review osst__secaudit M03): per-host clients
     // with an explicit verify_peer / verify_peer_name / SNI context.
@@ -3637,6 +3714,54 @@ final class OpenSubtitlesProviderTest extends TestCase
                 $this->assertStringContainsString('PHLIX_OPENSUBTITLES_CA_BUNDLE', $e->getMessage());
                 $this->assertStringContainsString($missing, $e->getMessage());
             }
+        } finally {
+            putenv('PHLIX_OPENSUBTITLES_CA_BUNDLE');
+        }
+    }
+
+    /**
+     * phlix-opensubtitles-032: the CA-bundle refusal interpolates an
+     * operator-supplied env value into a message that reaches the log — it
+     * must ride safeMessageExcerpt(), never the raw bytes. Control-byte
+     * fixture: ESC/CR/LF/DEL cannot forge a second log line through the
+     * refusal, and a MiB-scale padded path cannot blow the message past the
+     * 64-byte excerpt budget plus its truncation marker.
+     */
+    public function test_ca_bundle_refusal_excerpts_the_env_value(): void
+    {
+        $junk = "/tmp/phlix_ca_\x1b\x0d\x0aForged: second line\x0a"
+            . str_repeat('a', 10_240)
+            . "\x7f.pem";
+
+        $method = new \ReflectionMethod(OpenSubtitlesProvider::class, 'strictTlsContext');
+        $method->setAccessible(true);
+
+        try {
+            putenv('PHLIX_OPENSUBTITLES_CA_BUNDLE=' . $junk);
+
+            $thrown = null;
+            try {
+                $method->invoke(null, 'api.opensubtitles.com');
+                $this->fail('a control-byte-bearing unreadable bundle path must still refuse the client build');
+            } catch (OpenSubtitlesException $e) {
+                $thrown = $e;
+            }
+
+            $this->assertStringContainsString('PHLIX_OPENSUBTITLES_CA_BUNDLE', $thrown->getMessage());
+            // The raw value must NOT ride the message: no control bytes
+            // survive into it, and the padding never reaches it.
+            $this->assertDoesNotMatchRegularExpression(
+                '/[\x00-\x1F\x7F]/',
+                $thrown->getMessage(),
+                'control bytes must die at the excerpt boundary — no forged log lines',
+            );
+            $this->assertStringNotContainsString(str_repeat('a', 512), $thrown->getMessage(), 'the excerpt bounds the value');
+            $this->assertStringContainsString('...', $thrown->getMessage(), 'a cut value is marked as truncated');
+
+            // Budget: prefix + "is set to \"" + 64-byte excerpt + '...' marker
+            // + the fixed suffix. The excerpt is a bound, not a target —
+            // assert the ceiling, and that the message stayed sane-sized.
+            $this->assertLessThan(400, strlen($thrown->getMessage()), 'the refusal stays bounded despite a 10 KiB env value');
         } finally {
             putenv('PHLIX_OPENSUBTITLES_CA_BUNDLE');
         }
