@@ -312,6 +312,22 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     private const USER_AGENT_CONTACT_URL = 'https://github.com/detain/phlix-plugin-opensubtitles';
 
     /**
+     * Token class for the version segment of the User-Agent (finding
+     * phlix-opensubtitles-007).
+     *
+     * The manifest's `version` is copied verbatim into the UA of every
+     * request — API origin and trusted download hosts alike — and the shared
+     * {@see Manifest::fromArray()} accepts any string as a version, so a
+     * tampered or catalog-supplied manifest could otherwise split the
+     * outbound request or inflate every UA with junk. Admit only a
+     * semver-shaped token: a leading digit, then up to 31 further bytes of
+     * digits, ASCII letters, "." and "-", anchored with /D so a trailing
+     * newline can never pass the end anchor. Anything else renders the
+     * `'unknown'` sentinel ({@see pluginVersion()}).
+     */
+    private const UA_VERSION_PATTERN = '/^[0-9][0-9A-Za-z.\-]{0,31}$/D';
+
+    /**
      * Seconds subtracted from a login-advertised `expires_in` when computing
      * the local token deadline, so a token is refreshed slightly BEFORE the
      * server would start rejecting it (clock drift + in-flight requests).
@@ -350,6 +366,15 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * secondary belt against absurd payloads (finding 009).
      */
     private const MAX_SESSION_TOKEN_LEN = 2048;
+
+    /**
+     * Absolute length cap for a configured `api_key` setting
+     * ({@see apiKeyIsWellFormed()}). Real consumer keys are short opaque
+     * tokens far under this; the charset rule is the actual containment and
+     * the cap the secondary belt, mirroring the session-token law
+     * (finding phlix-opensubtitles-007).
+     */
+    private const MAX_API_KEY_LEN = 2048;
 
     /**
      * Hard cap (bytes) on the length of a response-supplied step-2 download
@@ -879,7 +904,12 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     public function configure(array $settings): void
     {
         $apiKey = $settings['api_key'] ?? null;
-        $this->apiKey = is_string($apiKey) ? $apiKey : '';
+        // The key rides the `Api-Key` header verbatim and the transport
+        // validates nothing when writing headers, so bytes outside the
+        // printable-ASCII token class collapse to '' here — the existing
+        // ensureEnabled() refusal then fires loudly at the call boundary
+        // instead of a CRLF splitting the request (finding 007).
+        $this->apiKey = is_string($apiKey) && self::apiKeyIsWellFormed($apiKey) ? $apiKey : '';
 
         $this->username = self::nonEmptyString($settings['username'] ?? null);
         $this->password = self::nonEmptyString($settings['password'] ?? null);
@@ -995,8 +1025,10 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * contact identity. Never throws — it runs from inside header construction
      * on every request.
      *
-     * @return string The manifest's `version` field, or `'unknown'` if the file
-     *         is missing, unreadable, or malformed on this call.
+     * @return string The manifest's `version` field when it is inside
+     *         {@see UA_VERSION_PATTERN}, or `'unknown'` if the file is
+     *         missing, unreadable, malformed, or the version carries bytes
+     *         outside the UA token class, on this call.
      *
      * @since 0.3.2
      */
@@ -1019,7 +1051,12 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
                 try {
                     $manifest = Manifest::fromJson($contents);
 
-                    if ($manifest->version !== '') {
+                    // The version rides the User-Agent of every request, so
+                    // it must be inside the semver-shaped token class; a
+                    // manifest bearing junk (CRLF included) degrades to the
+                    // sentinel instead of splitting the wire
+                    // (finding phlix-opensubtitles-007).
+                    if (preg_match(self::UA_VERSION_PATTERN, $manifest->version) === 1) {
                         $version = $manifest->version;
                     }
                 } catch (RuntimeException) {
@@ -1503,6 +1540,23 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     {
         return strlen($token) <= self::MAX_SESSION_TOKEN_LEN
             && preg_match('/^[\x21-\x7E]+$/D', $token) === 1;
+    }
+
+    /**
+     * The configured `api_key` is copied VERBATIM into the `Api-Key` header
+     * of every API-origin request ({@see defaultHeaders()}), and the vendored
+     * transport writes headers by raw concatenation — a key bearing CR, LF,
+     * NUL, DEL or other non-printables (an admin-settings privilege) could
+     * inject headers toward api.opensubtitles.com and the trusted download
+     * hosts. This is the session-token law ({@see
+     * sessionTokenIsWellFormed()}) applied to its sibling header input:
+     * printable ASCII (%x21-%x7E: no space, no control character, no DEL)
+     * within the cap (finding phlix-opensubtitles-007).
+     */
+    private static function apiKeyIsWellFormed(string $apiKey): bool
+    {
+        return strlen($apiKey) <= self::MAX_API_KEY_LEN
+            && preg_match('/^[\x21-\x7E]+$/D', $apiKey) === 1;
     }
 
     /**

@@ -386,6 +386,122 @@ final class OpenSubtitlesProviderTest extends TestCase
         $this->assertSame([], $history, 'the fail-fast must not consume the wire');
     }
 
+    /**
+     * Finding phlix-opensubtitles-007: the configured `api_key` is copied
+     * VERBATIM into the `Api-Key` header of every API-origin request, and the
+     * vendored transport writes headers by raw concatenation — a key bearing
+     * CR, LF, NUL or other non-printables (an admin-settings privilege)
+     * splits the outbound request. The gate is the session token's law
+     * (printable %x21-%x7E within the cap); refused bytes collapse to '' at
+     * configure(), which the existing ensureEnabled() refusal turns into a
+     * loud error at the call boundary instead of a silently poisoned wire.
+     */
+    public function test_crlf_api_key_collapses_to_empty_and_refuses_loudly(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $provider->configure(['api_key' => self::TEST_API_KEY . "\r\nX-Injected: canary"]);
+
+        $history = [];
+        $this->installFakeTransport($provider, [self::response(200, '{"data":[]}')], $history);
+
+        $provider->onEnable($this->stubContainer());
+
+        $thrown = null;
+        try {
+            $provider->searchByImdbId('133093', []);
+        } catch (OpenSubtitlesException $e) {
+            $thrown = $e;
+        }
+
+        $this->assertNotNull(
+            $thrown,
+            'a CRLF-bearing api_key must collapse to the empty key and trip the fail-fast',
+        );
+        $this->assertStringContainsString('api_key', $thrown->getMessage(), 'the message must name the setting');
+        $this->assertStringContainsString('empty', $thrown->getMessage(), 'the refusal reads as the empty-key law');
+        $this->assertSame([], $history, 'the fail-fast must not consume the wire');
+    }
+
+    /**
+     * The arms of the api_key gate: a well-formed key rides the wire
+     * verbatim, every byte outside the printable-ASCII token class collapses
+     * to '', and the cap is enforced at its exact edge (2048 survives, 2049
+     * does not) — the same containment shape as the session-token gate
+     * (finding phlix-opensubtitles-007).
+     */
+    public function test_api_key_gate_bounds_the_header_value(): void
+    {
+        // The admitting arm: a clean key reaches the wire unchanged.
+        $provider = new OpenSubtitlesProvider();
+        $provider->configure(['api_key' => self::TEST_API_KEY]);
+        $history = [];
+        $this->installFakeTransport($provider, [self::response(200, '{"data":[]}')], $history);
+        $provider->onEnable($this->stubContainer());
+        $provider->searchByHashRaw('8e245d9679d31e12', 12909756);
+        $this->assertCount(1, $history);
+        $this->assertSame(
+            self::TEST_API_KEY,
+            $history[0]['headers']['Api-Key'],
+            'a well-formed key must not be mangled by the gate',
+        );
+
+        // The cap's exact edge is inside the class: 2048 printable bytes
+        // admit, 2049 collapse.
+        $provider = new OpenSubtitlesProvider();
+        $edgeKey = str_repeat('a', 2048);
+        $provider->configure(['api_key' => $edgeKey]);
+        $history = [];
+        $this->installFakeTransport($provider, [self::response(200, '{"data":[]}')], $history);
+        $provider->onEnable($this->stubContainer());
+        $provider->searchByHashRaw('8e245d9679d31e12', 12909756);
+        $this->assertCount(1, $history);
+        $this->assertSame($edgeKey, $history[0]['headers']['Api-Key'], 'the cap is a bound, not the value');
+
+        // Each refusal arm collapses to the empty key: the next call dies in
+        // the ensureEnabled() refusal and the poisoned bytes never ride.
+        foreach (["\r\n split", "\rbare CR", "\nbare LF", "\x00 NUL", "\x7F DEL", ' space', 'ün'] as $junk) {
+            $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+            $provider->configure(['api_key' => 'good' . $junk . 'key']);
+            $history = [];
+            $this->installFakeTransport($provider, [], $history);
+            $provider->onEnable($this->stubContainer());
+
+            $thrown = null;
+            try {
+                $provider->searchByImdbId('133093', []);
+            } catch (OpenSubtitlesException $e) {
+                $thrown = $e;
+            }
+
+            $this->assertNotNull(
+                $thrown,
+                'a key containing ' . bin2hex($junk) . ' must collapse to the empty key',
+            );
+            $this->assertStringNotContainsString(
+                'good',
+                $thrown->getMessage(),
+                'the refusal names the setting, never the rejected bytes',
+            );
+            $this->assertSame([], $history, 'refused bytes must never reach the wire');
+        }
+
+        // Over the cap collapses too.
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $provider->configure(['api_key' => str_repeat('a', 2049)]);
+        $history = [];
+        $this->installFakeTransport($provider, [], $history);
+        $provider->onEnable($this->stubContainer());
+
+        $thrown = null;
+        try {
+            $provider->searchByImdbId('133093', []);
+        } catch (OpenSubtitlesException $e) {
+            $thrown = $e;
+        }
+        $this->assertNotNull($thrown, 'a key past the 2048-byte cap must collapse to the empty key');
+        $this->assertSame([], $history);
+    }
+
     // ---------------------------------------------------------------------
     // Boot safety: onEnable must not do HTTP / must not log in
     // ---------------------------------------------------------------------
@@ -8589,6 +8705,158 @@ final class OpenSubtitlesProviderTest extends TestCase
                 $pluginVersion->invoke(null),
                 'after the seam is released, pluginVersion() reads the real manifest again',
             );
+        } finally {
+            $seam->setValue(null, null);
+            $cached->setValue(null, null);
+            $this->assertNull(
+                $seam->getValue(),
+                'the seam must be released so the next reader gets the real manifest',
+            );
+            @unlink($fixturePath);
+        }
+    }
+
+    /**
+     * Finding phlix-opensubtitles-007: the manifest `version` is copied
+     * verbatim into the User-Agent of every request (API origin and trusted
+     * download hosts alike — it is the ToS contact identity), and the shared
+     * Manifest parser takes ANY string as a version, so a tampered or
+     * catalog-supplied manifest bearing CRLF could split the outbound
+     * request. The UA version is gated to a semver-shaped token class; a
+     * refused version renders the 'unknown' sentinel on the wire. Red-first
+     * shape per the seat: the fixture plants a CRLF version through the
+     * $manifestPathOverride seam — the tracked plugin.json is never written —
+     * with the two-sided restore pins of findings 056/057.
+     */
+    public function test_crlf_manifest_version_renders_unknown_on_the_wire(): void
+    {
+        $fixturePath = tempnam(sys_get_temp_dir(), 'oss-uainject-');
+        $this->assertIsString($fixturePath);
+
+        $seam = new \ReflectionProperty(OpenSubtitlesProvider::class, 'manifestPathOverride');
+        $seam->setAccessible(true);
+        $this->assertNull(
+            $seam->getValue(),
+            'the manifest-path seam must default to null so production reads the tracked manifest',
+        );
+
+        $cached = new \ReflectionProperty(OpenSubtitlesProvider::class, 'cachedPluginVersion');
+        $cached->setAccessible(true);
+        $pluginVersion = new \ReflectionMethod(OpenSubtitlesProvider::class, 'pluginVersion');
+        $pluginVersion->setAccessible(true);
+
+        try {
+            $cached->setValue(null, null);
+            $seam->setValue(null, $fixturePath);
+
+            file_put_contents($fixturePath, json_encode([
+                'name' => 'phlix-plugin-opensubtitles',
+                'version' => "0.6.0\r\nX-Injected: canary",
+            ]));
+
+            $this->assertSame(
+                'unknown',
+                $pluginVersion->invoke(null),
+                'a CRLF-bearing manifest version must degrade to the sentinel, never ride the UA',
+            );
+            $this->assertNull(
+                $cached->getValue(),
+                "a gated-off version is a failure verdict — 'unknown' must not be memoized",
+            );
+
+            $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+            $history = [];
+            $this->installFakeTransport($provider, [self::response(200, '{"data":[]}')], $history);
+
+            $provider->onEnable($this->stubContainer());
+            $provider->searchByPathRaw('/tmp/movie.mkv');
+
+            $this->assertCount(1, $history);
+            $this->assertSame(
+                'Phlix-Plugin-OpenSubtitles/unknown (+https://github.com/detain/phlix-plugin-opensubtitles)',
+                $history[0]['headers']['User-Agent'],
+                'the wire UA must carry the sentinel, not the injected bytes',
+            );
+        } finally {
+            $seam->setValue(null, null);
+            $cached->setValue(null, null);
+            $this->assertNull(
+                $seam->getValue(),
+                'the seam must be released so the next reader gets the real manifest',
+            );
+            @unlink($fixturePath);
+        }
+    }
+
+    /**
+     * Both arms of the UA version gate (finding phlix-opensubtitles-007):
+     * semver-shaped tokens — leading digit, then letters, digits, "." and
+     * "-", up to 32 bytes — ride the wire verbatim and memoize, while
+     * anything outside the class renders 'unknown' uncached. The /D anchor
+     * is load-bearing: without it a trailing newline passes $-anchored
+     * patterns.
+     */
+    public function test_ua_version_gate_admits_semver_shapes_and_refuses_junk(): void
+    {
+        $fixturePath = tempnam(sys_get_temp_dir(), 'oss-uagate-');
+        $this->assertIsString($fixturePath);
+
+        $seam = new \ReflectionProperty(OpenSubtitlesProvider::class, 'manifestPathOverride');
+        $seam->setAccessible(true);
+        $cached = new \ReflectionProperty(OpenSubtitlesProvider::class, 'cachedPluginVersion');
+        $cached->setAccessible(true);
+        $pluginVersion = new \ReflectionMethod(OpenSubtitlesProvider::class, 'pluginVersion');
+        $pluginVersion->setAccessible(true);
+
+        try {
+            $seam->setValue(null, $fixturePath);
+
+            // Admitting arms, including the exact 32-byte edge of the bound.
+            foreach (['1.2.3', '0.6.0-rc.1', '10.20.30-alpha.9', '1' . str_repeat('a', 31)] as $shape) {
+                $cached->setValue(null, null);
+                file_put_contents($fixturePath, json_encode([
+                    'name' => 'phlix-plugin-opensubtitles',
+                    'version' => $shape,
+                ]));
+
+                $this->assertSame(
+                    $shape,
+                    $pluginVersion->invoke(null),
+                    "a semver-shaped version ('$shape') must ride the UA verbatim",
+                );
+                $this->assertSame(
+                    $shape,
+                    $cached->getValue(),
+                    "a resolved version ('$shape') is a fact and must memoize",
+                );
+            }
+
+            // Refusing arms: outside the class in some header-relevant way.
+            foreach ([
+                'v1.0',
+                '1.0.0+build',
+                '1.0_beta',
+                "1.0\nX",
+                '1.0 ',
+                '',
+                '1' . str_repeat('a', 32),
+            ] as $junk) {
+                $cached->setValue(null, null);
+                file_put_contents($fixturePath, json_encode([
+                    'name' => 'phlix-plugin-opensubtitles',
+                    'version' => $junk,
+                ]));
+
+                $this->assertSame(
+                    'unknown',
+                    $pluginVersion->invoke(null),
+                    'a version outside the token class (' . json_encode($junk) . ') must render the sentinel',
+                );
+                $this->assertNull(
+                    $cached->getValue(),
+                    'the sentinel from a refused version (' . json_encode($junk) . ') must not memoize',
+                );
+            }
         } finally {
             $seam->setValue(null, null);
             $cached->setValue(null, null);
