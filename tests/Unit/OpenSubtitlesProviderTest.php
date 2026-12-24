@@ -8161,6 +8161,196 @@ final class OpenSubtitlesProviderTest extends TestCase
     }
 
     /**
+     * S-oss-015 (finding opensubtitles-015): the session epoch is bumped by
+     * every resetTransientState(), so the three reset callers are observable
+     * to in-flight round-trips. Pinned at exactly one bump per boundary and
+     * no bump anywhere else.
+     */
+    public function test_reset_transient_state_bumps_the_session_epoch_once_per_boundary(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+
+        $epoch = $this->privateProperty($provider, 'sessionEpoch');
+        $this->assertIsInt($epoch, 'the epoch is an int generation counter');
+
+        $provider->configure(['api_key' => self::TEST_API_KEY]);
+        $this->assertSame($epoch + 1, $this->privateProperty($provider, 'sessionEpoch'), 'configure() bumps');
+
+        $provider->onEnable($this->stubContainer());
+        $this->assertSame($epoch + 2, $this->privateProperty($provider, 'sessionEpoch'), 'onEnable() bumps');
+
+        $provider->onDisable();
+        $this->assertSame($epoch + 3, $this->privateProperty($provider, 'sessionEpoch'), 'onDisable() bumps');
+    }
+
+    /**
+     * S-oss-015 red-first core: a reconfiguration landing INSIDE the login
+     * round-trip must not let that pump's success resurrect the
+     * old-credentials token. The double runs configure() the moment the login
+     * dial is on the wire and delivers the 200 answer right after — the exact
+     * mid-yield moment — so login()'s post-await belt sees a moved epoch and
+     * discards the whole outcome; the search then rides the new
+     * configuration anonymously. Red pre-belt: isLoggedIn() true on a token
+     * the reset already dropped.
+     */
+    public function test_configure_during_the_login_yield_cannot_resurrect_an_old_credentials_token(): void
+    {
+        $provider = new OpenSubtitlesProvider(
+            apiKey: self::TEST_API_KEY,
+            username: 'old-user',
+            password: 'old-pass',
+        );
+        $provider->onEnable($this->stubContainer());
+        $recorder = $this->installRecordingHttpClient($provider);
+
+        $recorder->duringRequest = function (string $url) use ($provider): void {
+            if (str_ends_with($url, '/login')) {
+                $provider->configure([
+                    'api_key' => 'rotated-key-67890',
+                    'username' => 'new-user',
+                    'password' => 'new-pass',
+                ]);
+            }
+        };
+
+        $seam = new \ReflectionProperty(OpenSubtitlesProvider::class, 'requestWaitBoundOverride');
+        $seam->setAccessible(true);
+        $seam->setValue(null, static fn (): int => 0);
+
+        try {
+            $recorder->pending[] = new \Workerman\Http\Response(200, [], '{"token":"tok-old-generation"}');
+            $recorder->pending[] = new \Workerman\Http\Response(200, [], '{"data":[]}');
+
+            $provider->searchByImdbIdRaw('tt1234567');
+
+            $this->assertFalse($provider->isLoggedIn(), 'a stale pump must not install its session token');
+            $this->assertNull(
+                $this->privateProperty($provider, 'sessionToken'),
+                'the token the reset cleared stays cleared',
+            );
+            $this->assertNull(
+                $this->privateProperty($provider, 'tokenDeadlineNs'),
+                'and no expiry deadline rides with it',
+            );
+            $this->assertCount(2, $recorder->dials, 'login and the anonymous search leg each dial once');
+        } finally {
+            $seam->setValue(null, null);
+            $recorder->duringRequest = null;
+        }
+    }
+
+    /**
+     * S-oss-015 (the ladder/window half of the same race): a login 429
+     * landing after a mid-yield reset must not re-arm the rate window the
+     * reset cleared, and its transient-failure verdict must not reach the
+     * fresh ladder. Red pre-belt: the 429 arms rateLimitedUntil plus strike
+     * 1, and the search that drew it is deferred out of a window the new
+     * configuration never earned.
+     */
+    public function test_configure_during_the_login_yield_cannot_rearm_cleared_windows(): void
+    {
+        $provider = new OpenSubtitlesProvider(
+            apiKey: self::TEST_API_KEY,
+            username: 'u',
+            password: 'p',
+        );
+        $provider->onEnable($this->stubContainer());
+        $recorder = $this->installRecordingHttpClient($provider);
+
+        $recorder->duringRequest = function (string $url) use ($provider): void {
+            if (str_ends_with($url, '/login')) {
+                $provider->configure(['api_key' => self::TEST_API_KEY]);
+            }
+        };
+
+        $seam = new \ReflectionProperty(OpenSubtitlesProvider::class, 'requestWaitBoundOverride');
+        $seam->setAccessible(true);
+        $seam->setValue(null, static fn (): int => 0);
+
+        try {
+            $recorder->pending[] = new \Workerman\Http\Response(
+                429,
+                ['Retry-After' => '120'],
+                '{"message":"slow down"}',
+            );
+            $recorder->pending[] = new \Workerman\Http\Response(200, [], '{"data":[]}');
+
+            $results = $provider->searchByImdbIdRaw('tt1234567');
+
+            $this->assertSame(
+                [],
+                $results,
+                'the search rides the fresh configuration, not a window inherited from the old one',
+            );
+            $this->assertNull(
+                $this->privateProperty($provider, 'rateLimitedUntil'),
+                'the stale 429 must not re-arm the cleared rate window',
+            );
+            $this->assertNull(
+                $this->privateProperty($provider, 'rateDeadlineNs'),
+                'and its monotonic twin stays clear',
+            );
+            $this->assertSame(
+                0,
+                $this->privateProperty($provider, 'loginTransientStrikes'),
+                'the fresh ladder keeps no strike from the dead pump',
+            );
+        } finally {
+            $seam->setValue(null, null);
+            $recorder->duringRequest = null;
+        }
+    }
+
+    /**
+     * S-oss-015 (the abandonment twin of the finding-026 pin): a late landing
+     * on an abandoned wait feeds the latches only while its session
+     * generation is still current. A resetTransientState() between the
+     * timeout and the landing cleared the windows this response would arm,
+     * so the feed is suppressed and the body dies unread. The
+     * same-generation feed stays pinned by
+     * test_late_429_after_timeout_feeds_the_rate_latch.
+     */
+    public function test_late_429_after_a_session_reset_feeds_no_latch(): void
+    {
+        $provider = new OpenSubtitlesProvider(apiKey: self::TEST_API_KEY);
+        $provider->onEnable($this->stubContainer());
+        $recorder = $this->installRecordingHttpClient($provider);
+
+        $seam = new \ReflectionProperty(OpenSubtitlesProvider::class, 'requestWaitBoundOverride');
+        $seam->setAccessible(true);
+        $seam->setValue(null, static fn (): int => 0);
+
+        try {
+            try {
+                $provider->searchByImdbIdRaw('tt1234567');
+                $this->fail('an unanswered wait must time out');
+            } catch (OpenSubtitlesException $thrown) {
+                $this->assertStringContainsString('timed out', $thrown->getMessage());
+            }
+
+            // The reset lands after the abandonment, before the late answer.
+            $provider->configure(['api_key' => self::TEST_API_KEY]);
+
+            $onSuccess = $recorder->dials[0]['options']['success'] ?? null;
+            if (!is_callable($onSuccess)) {
+                $this->fail('the success callback must be handed to the client');
+            }
+            $onSuccess(new \Workerman\Http\Response(
+                429,
+                ['Retry-After' => '120'],
+                '{"message":"Too Many Requests"}',
+            ));
+
+            $this->assertNull(
+                $this->privateProperty($provider, 'rateLimitedUntil'),
+                'a late 429 from a dead generation must not re-arm the window the reset cleared',
+            );
+        } finally {
+            $seam->setValue(null, null);
+        }
+    }
+
+    /**
      * A throw escaping the dial synchronously — the psr7 Uri parser
      * rejecting a malformed response-supplied URL is the indicted shape —
      * must be converted into the single declared class (finding 037): the

@@ -741,6 +741,22 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
     private ?\Closure $transport;
 
     /**
+     * Session epoch: bumped by every {@see resetTransientState()} — the
+     * configure()/onEnable()/onDisable() boundaries that clear per-session
+     * state (finding opensubtitles-015).
+     *
+     * A round-trip crosses a yield while it pumps, and a reconfiguration can
+     * land inside that yield. Writers that touch provider state AFTER a
+     * round-trip ({@see login()}) or whose callbacks can land after the wait
+     * abandoned them ({@see httpRequest()}) capture this counter at entry and
+     * discard their write-back or latch feed once it has moved: a pump
+     * started under old credentials must never resurrect an old-credentials
+     * token or re-arm a window the reset just cleared. The guard shape
+     * mirrors the {@see $waiterAbandoned} belt it rides beside.
+     */
+    private int $sessionEpoch = 0;
+
+    /**
      * Session token obtained via login.
      */
     private ?string $sessionToken = null;
@@ -1057,12 +1073,23 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * Clear all per-session runtime state: the auth lifecycle (token, login flag,
      * expiry, in-flight) and the remembered budget windows. Called from
      * {@see configure()}, {@see onEnable()} and {@see onDisable()} so nothing
-     * survives a reconfiguration or an enable cycle boundary.
+     * survives a reconfiguration or an enable cycle boundary. The bump of
+     * {@see $sessionEpoch} is the invalidation half: it turns every
+     * round-trip still pumping under the OLD generation into a stale one,
+     * whose late callbacks suppress their write-backs instead of resurrecting
+     * what was just cleared (finding opensubtitles-015).
      *
      * @return void
      */
     private function resetTransientState(): void
     {
+        // Generation stamp: every in-flight round-trip that captured the
+        // previous value now knows its session is gone and discards its
+        // write-backs and latch feeds (finding opensubtitles-015). Bumped
+        // BEFORE the clears so a callback fired during them cannot slip
+        // between the check and the state it raced.
+        $this->sessionEpoch++;
+
         $this->sessionToken = null;
         $this->loginAttempted = false;
         $this->tokenDeadlineNs = null;
@@ -1514,6 +1541,14 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      */
     private function login(): void
     {
+        // Generation stamp captured at entry: the round-trip below yields,
+        // and configure()/onEnable()/onDisable() can land inside that yield.
+        // Every write-back after the await is gated on the epoch still being
+        // current, so a pump started under old credentials can neither
+        // install its token nor re-arm a window the reset just cleared
+        // (finding opensubtitles-015).
+        $epoch = $this->sessionEpoch;
+
         try {
             $body = json_encode([
                 'username' => $this->username,
@@ -1535,9 +1570,31 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         try {
             $response = $this->httpRequest('POST', 'login', ['Content-Type' => 'application/json'], $body);
         } catch (OpenSubtitlesException $e) {
+            if ($this->sessionEpoch !== $epoch) {
+                // The failure verdict belongs to a session that no longer
+                // exists: its strikes and login flag must not reach the
+                // freshly-reset ladder (finding opensubtitles-015).
+                $this->logger->debug(
+                    'OpenSubtitles login round-trip failed after a session reset; its outcome is discarded',
+                );
+
+                return;
+            }
+
             $this->loginAttempted = false;
             $this->noteTransientLoginFailure();
             $this->logger->warning('OpenSubtitles login transport failed: ' . $e->getMessage());
+
+            return;
+        }
+
+        if ($this->sessionEpoch !== $epoch) {
+            // The answer rode old credentials (or old windows) into a session
+            // that was reset while it pumped. Discard the whole outcome: no
+            // token, no deadline, no ladder reset, no rate latch.
+            $this->logger->debug(
+                'OpenSubtitles login response landed after a session reset; it is discarded',
+            );
 
             return;
         }
@@ -3087,6 +3144,16 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
         ?string $body = null,
         bool $metered = false,
     ): array {
+        // Session generation this dial belongs to, captured at entry: the
+        // callbacks below fire from the event loop after yields, and a
+        // resetTransientState() (configure/onEnable/onDisable) landing
+        // meanwhile makes every later landing stale — neither a state
+        // write-back nor a latch feed may survive it (finding
+        // opensubtitles-015). The belt is the same shape as the
+        // $waiterAbandoned flag below: the callback consults the captured
+        // value against the live counter at landing time.
+        $epoch = $this->sessionEpoch;
+
         // Wire-posture choke point (finding opensubtitles-035): a plain-http
         // absolute URL is refused HERE, not only behind the download-link
         // admission gate in downloadRaw() — no request this provider builds
@@ -3157,6 +3224,7 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
                 &$waiterAbandoned,
                 &$receivedBytes,
                 $isApiOriginRequest,
+                $epoch,
             ): void {
                 $state['status'] = $response->getStatusCode();
                 // PSR-7 shape: array<string, list<string>>. The 429 Retry-After
@@ -3164,6 +3232,19 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
                 $state['headers'] = $response->getHeaders();
 
                 if ($waiterAbandoned) {
+                    if ($this->sessionEpoch !== $epoch) {
+                        // The session this dial belonged to was reset
+                        // (reconfigured or cycled) while the late landing
+                        // pumped: its declarations describe windows
+                        // resetTransientState() has already cleared, and
+                        // feeding them here would re-arm what the caller-side
+                        // belts just discarded. The landing dies unread
+                        // (finding opensubtitles-015).
+                        $response->getBody()->close();
+
+                        return;
+                    }
+
                     // The caller already saw the local timeout and nobody
                     // reads this $state any more, so materializing the body
                     // would cost a copy — and the feed below a decode — that
