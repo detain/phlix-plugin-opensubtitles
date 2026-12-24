@@ -3703,6 +3703,17 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * Fail-fast guard for searches: refuse locally (zero network) inside a
      * remembered 429 window; a passed window clears itself.
      *
+     * How the host consumes this throw (finding opensubtitles-055): the
+     * phlix-server orchestrator `SubtitleFetchService::search()` skips a
+     * source only on RECORDED QUOTA EXHAUSTION, never on a rate window — so
+     * the exception lands on its generic `Throwable` arm, is logged as a
+     * per-item warning ("subtitle search failed for source — skipping") and
+     * the search falls through to the next provider. That is the correct
+     * fail-loud, but the latch itself stays a plugin-local fact: the host
+     * hears noise, not a deferral shape. A named deferral exception the host
+     * could skip on is server-side work, carried as a phlix-server report
+     * row (findings Outside/INTEG-2 family) — no code here.
+     *
      * @throws OpenSubtitlesException While the rate window is active.
      */
     private function guardSearchNotDeferred(): void
@@ -3730,6 +3741,19 @@ final class OpenSubtitlesProvider implements LifecycleInterface, ConfigurableInt
      * familiar {@see OpenSubtitlesQuotaExceededException} inside a remembered
      * exhausted window (download() translates it to the shared QuotaExceeded
      * exactly as it translates a network-surfaced one).
+     *
+     * How the host consumes each arm (finding opensubtitles-055): the quota
+     * arm is the only deferral with a structured host shape — the phlix-server
+     * orchestrator `SubtitleFetchService::download()` catches the shared
+     * QuotaExceeded, records the provider as exhausted (so later searches
+     * skip it) and reports the exhaustion. The rate arm is not: its
+     * OpenSubtitlesException lands on the orchestrator's generic `Throwable`
+     * arm as a per-item download failure with an error log, and searches
+     * inside the window surface as per-item warnings — correct fail-loud,
+     * but the rate latch stays a plugin-local fact. A named deferral
+     * exception the host could key on is server-side work, carried as a
+     * phlix-server report row (findings Outside/INTEG-2 family) — no code
+     * here.
      *
      * @throws OpenSubtitlesException While a rate window is active.
      * @throws OpenSubtitlesQuotaExceededException While the quota window is exhausted.
