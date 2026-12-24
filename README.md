@@ -93,11 +93,14 @@ callback well before the local deadline, so every wait ends settled.
 
 The ~31-second figure is a **per-dial** bound, not a per-call one. One
 business call can stack several sequential arms, each bounded at
-`HTTP_TIMEOUT_SEC + 1` (31 s): a cold authenticated download composes up
-to ~6 arms — bounded wait for an in-flight login, the step-1
-`POST /download`, a token-refresh login, the 401 retry, and the step-2
-link fetch — for a worst-case end-to-end latency of roughly **156 s**; a
-cold search composes about **93 s**. On a hooked runtime every arm
+`HTTP_TIMEOUT_SEC + 1` (31 s): a cold authenticated download composes at
+most 5 arms — one login arm (the `POST /login` dial, or a bounded wait
+for an in-flight one, never both), the step-1 `POST /download`, a
+token-refresh login, the 401 retry, and the step-2 link fetch — for a
+worst-case end-to-end latency of roughly **156 s** (5 × 31 s); a cold
+search composes at most 4 arms — the same login arm, the search `GET`,
+a token-refresh login and its 401 retry — for a worst case of roughly
+**124 s** (4 × 31 s). On a hooked runtime every arm
 yields normally, so these are budget ceilings an orchestrator should
 plan around, not stalls. On a non-hooked runtime one more wait sits
 *outside* the advertised bound: the vendor resolves DNS synchronously
@@ -154,8 +157,9 @@ The plugin implements the `Phlix\Shared\Plugin\LifecycleInterface`, `Phlix\Share
    refreshed when it reaches its advertised expiry or the server revokes it (a
    mid-session HTTP 401 costs exactly one refresh-and-retry, never a loop); a
    confirmed credential rejection suppresses further attempts for the enable
-   cycle. Transient login failures (transport errors, HTTP 429/5xx) instead
-   arm a bounded cooldown ladder: the Nth consecutive failure skips the next
+   cycle. Transient login failures (transport errors, HTTP 429/5xx, or a
+   token-less 2xx response) instead arm a bounded cooldown ladder: the Nth
+   consecutive failure skips the next
    N−1 connect attempts — at most 8 skips — and from the second strike on
    each failure also arms a monotonic wall-clock floor of
    min(2^strikes, 120) s, so a library-scan burst cannot burn the skip
